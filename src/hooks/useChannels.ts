@@ -42,9 +42,23 @@ export function useChannels() {
       }
     };
 
+    const handleChatDeleted = (data: { chatId: string }) => {
+      if (data.chatId.endsWith("@newsletter")) {
+        setChannels((prev) => prev.filter((c) => c.id !== data.chatId));
+      }
+    };
+
+    const handleHistorySynced = () => {
+      fetchChannels();
+    };
+
     socket.on("chat:updated", handleChatUpdated);
+    socket.on("chat:deleted", handleChatDeleted);
+    socket.on("history:synced", handleHistorySynced);
     return () => {
       socket.off("chat:updated", handleChatUpdated);
+      socket.off("chat:deleted", handleChatDeleted);
+      socket.off("history:synced", handleHistorySynced);
     };
   }, [fetchChannels]);
 

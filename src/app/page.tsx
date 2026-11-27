@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, useCallback, useMemo, useEffect } from "react";
+import { useState, useCallback, useMemo, useEffect, useRef } from "react";
+import type { MediaUploadItem, MediaUploadProgressEvent } from "@/types";
 import { useSocket } from "@/hooks/useSocket";
 import { useWhatsApp } from "@/hooks/useWhatsApp";
 import { useChats } from "@/hooks/useChats";
@@ -116,6 +117,44 @@ export default function Home() {
   const [privacyBlurToast, setPrivacyBlurToast] = useState<string | null>(null);
   const [isSyncingContacts, setIsSyncingContacts] = useState(false);
   const [syncToast, setSyncToast] = useState<string | null>(null);
+  const [mediaUploads, setMediaUploads] = useState<MediaUploadItem[]>([]);
+  const mediaUploadsRef = useRef<MediaUploadItem[]>([]);
+
+  useEffect(() => {
+    mediaUploadsRef.current = mediaUploads;
+  }, [mediaUploads]);
+
+  // Listen to backend Stage 2 (Server -> WhatsApp API) media upload progress events
+  useEffect(() => {
+    const socket = getSocket();
+
+    function onMediaUploadProgress(event: MediaUploadProgressEvent) {
+      setMediaUploads((prev) =>
+        prev.map((item) => {
+          if (item.id !== event.uploadId) return item;
+          if (item.stage === "completed" || item.stage === "failed") return item;
+          return {
+            ...item,
+            stage: event.stage,
+            serverProgress: event.stage === "uploading_to_server" ? event.progress : 100,
+            whatsappProgress:
+              event.stage === "uploading_to_whatsapp"
+                ? Math.max(item.whatsappProgress, event.progress)
+                : event.stage === "completed"
+                ? 100
+                : item.whatsappProgress,
+            detail: event.detail || item.detail,
+            error: event.error || item.error,
+          };
+        })
+      );
+    }
+
+    socket.on("media:upload-progress", onMediaUploadProgress);
+    return () => {
+      socket.off("media:upload-progress", onMediaUploadProgress);
+    };
+  }, []);
 
   const handleSyncContacts = useCallback(async () => {
     if (isSyncingContacts) return;
@@ -290,17 +329,159 @@ export default function Home() {
     [aliasedChats, aliasedChannels, activeChatId, aliases]
   );
 
-  const handleSendMessage = useCallback(
-    async (text: string, file?: File, replyToMessageId?: string) => {
-      if (!activeChatId) return;
-      try {
-        let res;
-        if (file) {
-          res = await api.sendMediaMessage(activeChatId, file, text, replyToMessageId);
-        } else {
-          res = await api.sendMessage(activeChatId, text, replyToMessageId);
+  const handleDismissUpload = useCallback((uploadId: string) => {
+    setMediaUploads((prev) => {
+      const target = prev.find((u) => u.id === uploadId);
+      if (target?.previewUrl) {
+        URL.revokeObjectURL(target.previewUrl);
+      }
+      return prev.filter((u) => u.id !== uploadId);
+    });
+  }, []);
+
+  const executeMediaUpload = useCallback(
+    async (item: MediaUploadItem) => {
+      const res = await api.sendMediaMessageWithProgress(
+        item.chatId,
+        item.file,
+        {
+          caption: item.caption,
+          replyToMessageId: item.replyToMessageId,
+          uploadId: item.id,
+        },
+        {
+          onServerProgress: (percent, loaded, total) => {
+            const loadedMb = (loaded / (1024 * 1024)).toFixed(1);
+            const totalMb = (total / (1024 * 1024)).toFixed(1);
+            setMediaUploads((prev) =>
+              prev.map((u) =>
+                u.id === item.id && u.stage === "uploading_to_server"
+                  ? {
+                      ...u,
+                      serverProgress: percent,
+                      detail: `Tahap 1/2 · Mengunggah ke server (${percent}% · ${loadedMb}/${totalMb} MB)`,
+                    }
+                  : u
+              )
+            );
+          },
+          onServerUploadComplete: () => {
+            setMediaUploads((prev) =>
+              prev.map((u) =>
+                u.id === item.id && u.stage === "uploading_to_server"
+                  ? {
+                      ...u,
+                      stage: "uploading_to_whatsapp",
+                      serverProgress: 100,
+                      whatsappProgress: Math.max(u.whatsappProgress, 10),
+                      detail: "Tahap 2/2 · File diterima server, mengirim ke WhatsApp API...",
+                    }
+                  : u
+              )
+            );
+          },
         }
-        
+      );
+
+      if (res.success && res.data) {
+        appendMessage(res.data);
+        setMediaUploads((prev) =>
+          prev.map((u) =>
+            u.id === item.id
+              ? {
+                  ...u,
+                  stage: "completed",
+                  serverProgress: 100,
+                  whatsappProgress: 100,
+                  detail: "Terkirim ke WhatsApp ✓",
+                  error: undefined,
+                }
+              : u
+          )
+        );
+        setTimeout(() => {
+          handleDismissUpload(item.id);
+        }, 2500);
+      } else {
+        setMediaUploads((prev) =>
+          prev.map((u) =>
+            u.id === item.id
+              ? {
+                  ...u,
+                  stage: "failed",
+                  error: res.error || "Gagal mengirim media ke WhatsApp.",
+                }
+              : u
+          )
+        );
+      }
+    },
+    [appendMessage, handleDismissUpload]
+  );
+
+  const handleRetryUpload = useCallback(
+    (uploadId: string) => {
+      const existing = mediaUploadsRef.current.find((u) => u.id === uploadId);
+      if (!existing) return;
+
+      const resetItem: MediaUploadItem = {
+        ...existing,
+        stage: "uploading_to_server",
+        serverProgress: 0,
+        whatsappProgress: 0,
+        detail: "Tahap 1/2 · Mengunggah ulang ke server...",
+        error: undefined,
+      };
+      setMediaUploads((prev) => prev.map((u) => (u.id === uploadId ? resetItem : u)));
+      void executeMediaUpload(resetItem);
+    },
+    [executeMediaUpload]
+  );
+
+  const handleSendMessage = useCallback(
+    async (text: string, files?: File[], replyToMessageId?: string) => {
+      if (!activeChatId) return;
+
+      // Multi-file / multi-photo upload with 2-stage progress tracking
+      if (files && files.length > 0) {
+        const items: MediaUploadItem[] = files.map((file, idx) => ({
+          id: `up-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 8)}`,
+          chatId: activeChatId,
+          file,
+          fileName: file.name || `media-${idx + 1}`,
+          fileSize: file.size,
+          mimetype: file.type || "application/octet-stream",
+          previewUrl: file.type.startsWith("image/") ? URL.createObjectURL(file) : null,
+          caption: idx === 0 && text ? text : undefined,
+          replyToMessageId: idx === 0 ? replyToMessageId : undefined,
+          stage: "uploading_to_server",
+          serverProgress: 0,
+          whatsappProgress: 0,
+          detail: "Tahap 1/2 · Memulai unggah ke server...",
+        }));
+
+        setMediaUploads((prev) => [...prev, ...items]);
+
+        // Upload concurrently (up to 3 files simultaneously) so multi-photo uploads run fast & safely
+        const CONCURRENCY = 3;
+        let nextIndex = 0;
+        const worker = async () => {
+          while (nextIndex < items.length) {
+            const current = items[nextIndex++];
+            await executeMediaUpload(current);
+          }
+        };
+        const workers = Array.from(
+          { length: Math.min(CONCURRENCY, items.length) },
+          () => worker()
+        );
+        await Promise.all(workers);
+        return;
+      }
+
+      // Plain text message
+      try {
+        const res = await api.sendMessage(activeChatId, text, replyToMessageId);
         if (res.success && res.data) {
           appendMessage(res.data);
         }
@@ -308,7 +489,7 @@ export default function Home() {
         console.error("Failed to send message:", err);
       }
     },
-    [activeChatId, appendMessage]
+    [activeChatId, appendMessage, executeMediaUpload]
   );
 
   const handleBack = useCallback(() => {
@@ -441,6 +622,9 @@ export default function Home() {
           hasMore={hasMore}
           highlightedMessageId={targetMessage?.id}
           focusTrigger={focusTrigger}
+          uploads={mediaUploads.filter((u) => u.chatId === activeChatId)}
+          onRetryUpload={handleRetryUpload}
+          onDismissUpload={handleDismissUpload}
           onSendMessage={handleSendMessage}
           onLoadMore={loadMore}
           onJumpToMessage={handleJumpToMessage}

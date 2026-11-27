@@ -151,24 +151,127 @@ export async function sendMessage(chatId: string, text: string, replyToMessageId
   });
 }
 
+export interface SendMediaProgressCallbacks {
+  onServerProgress?: (percent: number, loaded: number, total: number) => void;
+  onServerUploadComplete?: () => void;
+}
+
+function classifyHttpUploadError(status: number, bodyText: string): string {
+  try {
+    const parsed = JSON.parse(bodyText) as { error?: string };
+    if (parsed?.error) return parsed.error;
+  } catch {
+    // Non-JSON error response (e.g. reverse proxy HTML page)
+  }
+
+  switch (status) {
+    case 400:
+      return "Permintaan unggah tidak valid (HTTP 400).";
+    case 401:
+    case 403:
+      return `Sesi login aplikasi tidak valid atau berakhir (HTTP ${status}). Silakan login ulang.`;
+    case 413:
+      return "Ukuran file terlalu besar untuk diunggah ke server (HTTP 413 Payload Too Large).";
+    case 502:
+      return "Server backend tidak merespons (HTTP 502 Bad Gateway).";
+    case 503:
+      return "WhatsApp sedang tidak terhubung atau layanan sibuk (HTTP 503).";
+    case 504:
+      return "Waktu tunggu server habis saat meneruskan ke WhatsApp API (HTTP 504 Gateway Timeout).";
+    default:
+      return `Gagal mengunggah file (HTTP ${status}).`;
+  }
+}
+
+export function sendMediaMessageWithProgress(
+  chatId: string,
+  file: File,
+  options?: {
+    caption?: string;
+    replyToMessageId?: string;
+    uploadId?: string;
+  },
+  callbacks?: SendMediaProgressCallbacks
+): Promise<ApiResponse<Message>> {
+  return new Promise((resolve) => {
+    const formData = new FormData();
+    formData.append("chatId", chatId);
+    formData.append("file", file);
+    if (options?.caption) formData.append("caption", options.caption);
+    if (options?.replyToMessageId) formData.append("replyToMessageId", options.replyToMessageId);
+    if (options?.uploadId) formData.append("uploadId", options.uploadId);
+
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `${BASE_URL}/api/messages/media`, true);
+    xhr.timeout = 180000; // 3 minutes
+
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && event.total > 0) {
+        const percent = Math.min(100, Math.round((event.loaded / event.total) * 100));
+        callbacks?.onServerProgress?.(percent, event.loaded, event.total);
+      }
+    };
+
+    xhr.upload.onload = () => {
+      callbacks?.onServerProgress?.(100, file.size, file.size);
+      callbacks?.onServerUploadComplete?.();
+    };
+
+    xhr.onload = () => {
+      const responseText = xhr.responseText || "";
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          const parsed = JSON.parse(responseText) as ApiResponse<Message>;
+          if (!parsed.success && !parsed.error) {
+            parsed.error = "Server gagal memproses file.";
+          }
+          resolve(parsed);
+        } catch {
+          resolve({
+            success: false,
+            error: "Respons server tidak valid setelah mengunggah file.",
+          });
+        }
+      } else {
+        resolve({
+          success: false,
+          error: classifyHttpUploadError(xhr.status, responseText),
+        });
+      }
+    };
+
+    xhr.onerror = () => {
+      resolve({
+        success: false,
+        error: "Koneksi ke server terputus saat mengunggah file. Periksa koneksi jaringan Anda.",
+      });
+    };
+
+    xhr.ontimeout = () => {
+      resolve({
+        success: false,
+        error: "Waktu unggah habis (timeout) saat menghubungi server.",
+      });
+    };
+
+    xhr.onabort = () => {
+      resolve({
+        success: false,
+        error: "Proses unggah dibatalkan.",
+      });
+    };
+
+    xhr.send(formData);
+  });
+}
+
 export async function sendMediaMessage(
   chatId: string,
   file: File,
   caption?: string,
   replyToMessageId?: string
 ) {
-  const formData = new FormData();
-  formData.append("chatId", chatId);
-  formData.append("file", file);
-  if (caption) formData.append("caption", caption);
-  if (replyToMessageId) formData.append("replyToMessageId", replyToMessageId);
-
-  const response = await fetch("/api/messages/media", {
-    method: "POST",
-    body: formData,
-  });
-
-  return (await response.json()) as ApiResponse<Message>;
+  return sendMediaMessageWithProgress(chatId, file, { caption, replyToMessageId });
 }
 
 export async function starMessage(chatId: string, messageId: string, isStarred: boolean) {

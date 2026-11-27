@@ -196,6 +196,17 @@ function extractContextInfo(content: proto.IMessage | undefined): proto.IContext
 }
 
 /**
+ * Extracts mentioned JIDs from a raw WAMessage's contextInfo (if present).
+ */
+export function extractMentionedJids(raw: WAMessage): string[] {
+  const unwrapped = unwrapMessage(raw.message);
+  const contextInfo = extractContextInfo(unwrapped);
+  const mentioned = contextInfo?.mentionedJid;
+  if (!Array.isArray(mentioned) || mentioned.length === 0) return [];
+  return mentioned.filter((jid): jid is string => typeof jid === "string" && jid.length > 0);
+}
+
+/**
  * Extracts the quoted message ID if this message is a reply.
  */
 function extractQuotedMessageId(content: proto.IMessage | undefined): string | undefined {

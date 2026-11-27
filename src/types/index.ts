@@ -46,6 +46,41 @@ export interface Message {
   senderName?: string;
   chatName?: string;
   isStarred?: boolean;
+  /** Resolved mention display names keyed by raw mention identifier (digits or JID) */
+  mentions?: Record<string, string>;
+}
+
+export type MediaUploadStage =
+  | "uploading_to_server"
+  | "uploading_to_whatsapp"
+  | "completed"
+  | "failed";
+
+export interface MediaUploadProgressEvent {
+  uploadId: string;
+  chatId: string;
+  stage: MediaUploadStage;
+  /** Progress percentage (0-100) within the current stage */
+  progress: number;
+  detail?: string;
+  error?: string;
+}
+
+export interface MediaUploadItem {
+  id: string;
+  chatId: string;
+  file: File;
+  fileName: string;
+  fileSize: number;
+  mimetype: string;
+  previewUrl?: string | null;
+  caption?: string;
+  replyToMessageId?: string;
+  stage: MediaUploadStage;
+  serverProgress: number;
+  whatsappProgress: number;
+  detail?: string;
+  error?: string;
 }
 
 export interface SearchMessageResult extends Message {
@@ -130,6 +165,7 @@ export interface ServerToClientEvents {
   "chat:deleted": (data: { chatId: string }) => void;
   "typing:updated": (data: TypingEvent) => void;
   "history:synced": (data: { count: number; syncType?: string }) => void;
+  "media:upload-progress": (data: MediaUploadProgressEvent) => void;
 }
 
 export interface ClientToServerEvents {

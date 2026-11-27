@@ -1171,6 +1171,90 @@ button {
 
 .message-text {
   white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* ─── WhatsApp Markdown, Links & Mentions ─────────────────────── */
+.wa-paragraph {
+  display: inline;
+}
+
+.wa-bold {
+  font-weight: 700;
+}
+
+.wa-italic {
+  font-style: italic;
+}
+
+.wa-strike {
+  text-decoration: line-through;
+  opacity: 0.85;
+}
+
+.wa-inline-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.84em;
+  background: rgba(0, 0, 0, 0.25);
+  border-radius: 4px;
+  padding: 1px 5px;
+  color: #e9edef;
+}
+
+.wa-code-block {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.82rem;
+  line-height: 1.45;
+  background: rgba(0, 0, 0, 0.3);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 6px;
+  padding: 8px 10px;
+  margin: 4px 0;
+  overflow-x: auto;
+  white-space: pre;
+  color: #e9edef;
+}
+
+.wa-blockquote {
+  margin: 4px 0;
+  padding: 3px 0 3px 10px;
+  border-left: 3px solid rgba(255, 255, 255, 0.45);
+  color: rgba(233, 237, 239, 0.82);
+}
+
+.wa-list {
+  margin: 4px 0;
+  padding-left: 20px;
+  white-space: normal;
+}
+
+.wa-list li {
+  margin: 2px 0;
+}
+
+.wa-link {
+  color: #53bdeb;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  word-break: break-all;
+  cursor: pointer;
+}
+
+.wa-link:hover {
+  color: #7cd0f5;
+}
+
+.wa-mention {
+  color: #53bdeb;
+  font-weight: 500;
+  background: rgba(83, 189, 235, 0.12);
+  border-radius: 4px;
+  padding: 0 3px;
+}
+
+.wa-mention-all {
+  color: #06cf9c;
+  background: rgba(6, 207, 156, 0.14);
 }
 
 /* Inline timestamp — the spacer reserves room at the end of the last line */
@@ -1859,6 +1943,363 @@ button {
 
 .input-attachment-remove:hover {
   background: var(--accent-danger);
+}
+
+/* ─── Multi-Photo / Multi-File Attachment Bar & Drop Zone ─────── */
+.message-input-container {
+  position: relative;
+}
+
+.message-input-container.input-drop-active {
+  outline: 2px dashed var(--accent-primary);
+  outline-offset: -4px;
+  background: rgba(0, 168, 132, 0.08);
+}
+
+.input-drop-overlay {
+  position: absolute;
+  inset: 0;
+  background: rgba(11, 20, 26, 0.85);
+  color: var(--accent-primary);
+  font-weight: 600;
+  font-size: 0.9375rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 20;
+  pointer-events: none;
+  border-radius: var(--radius-sm);
+}
+
+.input-attachments-bar {
+  margin: 8px 16px 4px;
+  padding: 8px 10px;
+  background: var(--bg-sidebar);
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.08));
+  border-radius: var(--radius-md);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.input-attachments-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+}
+
+.input-attachments-count {
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.input-attachments-clear {
+  background: transparent;
+  border: none;
+  color: #f15c6d;
+  font-size: 0.78rem;
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 4px;
+}
+
+.input-attachments-clear:hover {
+  background: rgba(241, 92, 109, 0.12);
+}
+
+.input-attachments-strip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  overflow-x: auto;
+  padding: 6px 2px 2px;
+}
+
+.input-attachment-item {
+  position: relative;
+  flex-shrink: 0;
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+}
+
+.input-attachment-thumb {
+  display: block;
+  width: 72px;
+  height: 72px;
+  object-fit: cover;
+  border-radius: var(--radius-sm);
+}
+
+.input-attachment-file-chip {
+  height: 72px;
+  max-width: 180px;
+  padding: 8px 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-primary);
+}
+
+.input-attachment-file-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.input-attachment-file-name {
+  font-size: 0.78rem;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.input-attachment-file-size {
+  font-size: 0.7rem;
+  color: var(--text-secondary);
+}
+
+.input-attachment-add {
+  flex-shrink: 0;
+  width: 72px;
+  height: 72px;
+  border: 1.5px dashed rgba(255, 255, 255, 0.2);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-size: 0.72rem;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+
+.input-attachment-add:hover {
+  border-color: var(--accent-primary);
+  color: var(--accent-primary);
+  background: rgba(0, 168, 132, 0.08);
+}
+
+/* ─── 2-Stage Media Upload Progress Tray ──────────────────────── */
+.upload-progress-tray {
+  background: var(--bg-sidebar);
+  border-top: 1px solid var(--border-default, rgba(255, 255, 255, 0.08));
+  padding: 8px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.upload-tray-summary {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.upload-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  background: var(--bg-input);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.upload-item.stage-failed {
+  border-color: rgba(241, 92, 109, 0.45);
+  background: rgba(241, 92, 109, 0.08);
+}
+
+.upload-item.stage-completed {
+  border-color: rgba(0, 168, 132, 0.45);
+  background: rgba(0, 168, 132, 0.08);
+}
+
+.upload-item-thumb-wrap {
+  flex-shrink: 0;
+  width: 40px;
+  height: 40px;
+  border-radius: 6px;
+  overflow: hidden;
+  background: rgba(0, 0, 0, 0.25);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.upload-item-thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.upload-item-icon {
+  color: var(--text-secondary);
+  display: flex;
+}
+
+.upload-item-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.upload-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.upload-item-name {
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.upload-item-size {
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.upload-item-stages {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 0.72rem;
+}
+
+.upload-stage-pill {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-weight: 500;
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text-secondary);
+}
+
+.upload-stage-pill.active {
+  background: rgba(83, 189, 235, 0.18);
+  color: #53bdeb;
+}
+
+.upload-stage-pill.done {
+  background: rgba(0, 168, 132, 0.2);
+  color: #06cf9c;
+}
+
+.upload-stage-pill.error {
+  background: rgba(241, 92, 109, 0.2);
+  color: #f15c6d;
+}
+
+.upload-stage-arrow {
+  color: var(--text-secondary);
+  opacity: 0.6;
+}
+
+.upload-progress-track {
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+}
+
+.upload-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #53bdeb;
+  transition: width 0.2s ease;
+}
+
+.upload-progress-fill.uploading_to_whatsapp {
+  background: linear-gradient(90deg, #00a884, #53bdeb);
+}
+
+.upload-progress-fill.completed {
+  background: #00a884;
+}
+
+.upload-item-detail {
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+}
+
+.upload-item-error {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.upload-error-reason {
+  font-size: 0.76rem;
+  color: #ff8b97;
+  line-height: 1.35;
+}
+
+.upload-error-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.upload-retry-btn,
+.upload-dismiss-btn {
+  font-size: 0.75rem;
+  font-weight: 500;
+  padding: 3px 10px;
+  border-radius: 6px;
+  border: none;
+  cursor: pointer;
+}
+
+.upload-retry-btn {
+  background: var(--accent-primary, #00a884);
+  color: #0b141a;
+}
+
+.upload-retry-btn:hover {
+  opacity: 0.9;
+}
+
+.upload-dismiss-btn {
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--text-primary);
+}
+
+.upload-dismiss-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.upload-close-icon {
+  background: transparent;
+  border: none;
+  color: var(--text-secondary);
+  cursor: pointer;
+  padding: 2px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.upload-close-icon:hover {
+  color: var(--text-primary);
 }
 
 .message-input {
@@ -3028,8 +3469,11 @@ video.status-detail-media {
 .privacy-blur-active .message-search-snippet,
 .privacy-blur-active .status-item-text,
 .privacy-blur-active .message-media img,
-.privacy-blur-active .message-media video {
-  filter: blur(6px);
+.privacy-blur-active .message-media video,
+.privacy-blur-active .message-sticker img,
+.privacy-blur-active .sticker-image,
+.privacy-blur-active .status-detail-media {
+  filter: blur(8px);
   transition: filter 0.2s cubic-bezier(0.4, 0, 0.2, 1);
   user-select: none;
 }
@@ -3042,6 +3486,9 @@ video.status-detail-media {
 .privacy-blur-active .message-bubble:hover .document-card-name,
 .privacy-blur-active .message-bubble:hover .message-media img,
 .privacy-blur-active .message-bubble:hover .message-media video,
+.privacy-blur-active .message-bubble:hover .message-sticker img,
+.privacy-blur-active .message-bubble:hover .sticker-image,
+.privacy-blur-active .status-detail-card:hover .status-detail-media,
 .privacy-blur-active .chat-header-info:hover .chat-header-name,
 .privacy-blur-active .input-reply-preview:hover .input-reply-preview-content,
 .privacy-blur-active .message-search-item:hover .message-search-snippet {

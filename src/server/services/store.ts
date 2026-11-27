@@ -628,12 +628,154 @@ class Store {
     return this.resolveChatName(senderId, pushName);
   }
 
+  /**
+   * Resolves a mention identifier (raw LID/PN digits or full JID) to a human-readable contact name.
+   * Priority:
+   * 1. Saved address book contact name (via mapped PN, direct PN, or direct LID)
+   * 2. Profile pushName / verifiedName (direct LID, mapped PN, or direct PN)
+   * 3. Non-digit chat name in store
+   * 4. Self ("You") if matching userJid / userLid
+   * 5. Formatted phone number if a PN JID is known
+   */
+  resolveMentionName(rawIdentifier: string): string | undefined {
+    if (!rawIdentifier) return undefined;
+    const cleaned = rawIdentifier.trim().replace(/^@/, "");
+    if (!cleaned) return undefined;
+
+    const normalized = cleaned.includes("@") ? normalizeJid(cleaned) : cleaned;
+    const digits = normalized.split("@")[0].split(":")[0];
+    if (!digits) return undefined;
+
+    const lidCandidate = normalized.endsWith("@lid") ? normalized : `${digits}@lid`;
+    const pnCandidate = normalized.endsWith("@s.whatsapp.net")
+      ? normalized
+      : `${digits}@s.whatsapp.net`;
+    const mappedPn = this.lidToPn.get(lidCandidate);
+
+    const isValidLabel = (label: string | undefined, jidToCompare: string): label is string => {
+      if (!label) return false;
+      const trimmed = label.trim();
+      return (
+        trimmed.length > 0 &&
+        trimmed !== digits &&
+        trimmed !== jidToCompare &&
+        trimmed !== jidToCompare.split("@")[0]
+      );
+    };
+
+    // 1. Address book name (mapped PN -> direct PN -> direct LID)
+    const mappedPnContact = mappedPn ? this.contacts.get(mappedPn) : undefined;
+    const directPnContact = this.contacts.get(pnCandidate);
+    const directLidContact = this.contacts.get(lidCandidate);
+
+    if (isValidLabel(mappedPnContact?.name, mappedPn || "")) return mappedPnContact!.name!.trim();
+    if (isValidLabel(directPnContact?.name, pnCandidate)) return directPnContact!.name!.trim();
+    if (isValidLabel(directLidContact?.name, lidCandidate)) return directLidContact!.name!.trim();
+
+    // 2. Push name / verified business name (direct LID -> mapped PN -> direct PN)
+    for (const [contact, jid] of [
+      [directLidContact, lidCandidate],
+      [mappedPnContact, mappedPn || ""],
+      [directPnContact, pnCandidate],
+    ] as const) {
+      if (isValidLabel(contact?.pushName, jid)) return contact!.pushName!.trim();
+      if (isValidLabel(contact?.verifiedName, jid)) return contact!.verifiedName!.trim();
+    }
+
+    // 3. Chat display name if stored
+    for (const jid of [mappedPn, pnCandidate, lidCandidate]) {
+      if (!jid) continue;
+      const chat = this.chats.get(jid);
+      if (chat && !chat.isGroup && isValidLabel(chat.name, jid)) {
+        return chat.name.trim();
+      }
+    }
+
+    // 4. Self check
+    if (this.isSelf(lidCandidate) || this.isSelf(pnCandidate)) {
+      return "You";
+    }
+
+    // 5. Formatted phone number if PN is known (either via LID->PN mapping or explicit @s.whatsapp.net)
+    if (mappedPn) {
+      return formatPhoneNumber(mappedPn);
+    }
+    if (normalized.endsWith("@s.whatsapp.net")) {
+      return formatPhoneNumber(pnCandidate);
+    }
+
+    return undefined;
+  }
+
+  /**
+   * Scans message text and optional mentionedJid list to produce a map of
+   * raw mention tokens (e.g. "116836112826433" or "628123456789") -> resolved contact names.
+   */
+  resolveMentionsInText(
+    text?: string | null,
+    extraMentionedJids?: string[]
+  ): Record<string, string> | undefined {
+    const tokens = new Set<string>();
+
+    if (text) {
+      const mentionRegex = /(^|[^\w.%+-])@(\d{7,20})(?:@(?:s\.whatsapp\.net|lid))?\b/g;
+      let match: RegExpExecArray | null;
+      while ((match = mentionRegex.exec(text)) !== null) {
+        if (match[2]) tokens.add(match[2]);
+      }
+    }
+
+    if (extraMentionedJids && extraMentionedJids.length > 0) {
+      for (const jid of extraMentionedJids) {
+        const normalized = normalizeJid(jid);
+        const digits = normalized.split("@")[0].split(":")[0];
+        if (digits && /^\d{7,20}$/.test(digits)) {
+          tokens.add(digits);
+        }
+      }
+    }
+
+    if (tokens.size === 0) return undefined;
+
+    const resolved: Record<string, string> = {};
+    for (const token of tokens) {
+      // Also check full JID from extraMentionedJids if available
+      const matchingFullJid = extraMentionedJids?.find(
+        (j) => normalizeJid(j).split("@")[0] === token
+      );
+      const name =
+        (matchingFullJid ? this.resolveMentionName(matchingFullJid) : undefined) ||
+        this.resolveMentionName(token);
+      if (name) {
+        resolved[token] = name;
+      }
+    }
+
+    return Object.keys(resolved).length > 0 ? resolved : undefined;
+  }
+
+  /**
+   * Replaces @<digits> / @<jid> mention tokens in plain preview strings (such as
+   * sidebar lastMessage or quoted message snippets) with @<Contact Name>.
+   */
+  replaceMentionsInText(text: string): string {
+    if (!text || !text.includes("@")) return text;
+    return text.replace(
+      /(^|[^\w.%+-])@(\d{7,20})(?:@(?:s\.whatsapp\.net|lid))?\b/g,
+      (fullMatch, prefix: string, digits: string) => {
+        const resolved = this.resolveMentionName(digits);
+        return resolved ? `${prefix}@${resolved}` : fullMatch;
+      }
+    );
+  }
+
   private formatQuotedMessage(quoted: unknown, chatId: string): QuotedMessage | undefined {
     if (!quoted) return undefined;
     const q = quoted as QuotedMessage;
     return {
       ...q,
       senderName: this.resolveQuotedSenderName(q.sender, chatId, q.senderName),
+      text: q.text ? this.replaceMentionsInText(q.text) : q.text,
     };
   }
 
@@ -720,6 +862,9 @@ class Store {
     return {
       ...chat,
       name: this.resolveChatName(chat.id, chat.name),
+      lastMessage: this.isValidPreview(chat.lastMessage)
+        ? this.replaceMentionsInText(chat.lastMessage)
+        : "",
     };
   }
 
@@ -732,7 +877,9 @@ class Store {
         ...c,
         id: canonicalId,
         name: this.resolveChatName(canonicalId, c.name),
-        lastMessage: this.isValidPreview(c.lastMessage) ? c.lastMessage : "",
+        lastMessage: this.isValidPreview(c.lastMessage)
+          ? this.replaceMentionsInText(c.lastMessage)
+          : "",
       };
       if (!existing) {
         deduped.set(canonicalId, normalizedChat);
@@ -759,7 +906,9 @@ class Store {
         const mapped: Chat = {
           id: canonicalId,
           name: this.resolveChatName(canonicalId, c.name),
-          lastMessage: this.isValidPreview(c.lastMessage) ? c.lastMessage : "",
+          lastMessage: this.isValidPreview(c.lastMessage)
+            ? this.replaceMentionsInText(c.lastMessage)
+            : "",
           lastMessageTimestamp: Number(c.lastMessageTimestamp),
           unreadCount: c.unreadCount,
           isGroup: c.isGroup,
@@ -1170,22 +1319,27 @@ class Store {
             !m.text?.startsWith("[Event:")
         )
         .reverse()
-        .map((m) => ({
-          id: m.id,
-          chatId: m.chatId,
-          senderId: m.senderId,
-          senderName: this.resolveMessageSenderName(m.senderId, m.pushName || undefined),
-          timestamp: Number(m.timestamp),
-          type: m.type as MessageType,
-          text: m.text || undefined,
-          media: m.media as Message["media"],
-          quotedMessageId: m.quotedMessageId || undefined,
-          quotedMessage: this.formatQuotedMessage(m.quotedMessage, m.chatId),
-          fromMe: m.fromMe,
-          status: (m.status || "pending") as MessageStatus,
-          pushName: m.pushName || undefined,
-          isStarred: m.isStarred,
-        }));
+        .map((m) => {
+          const mediaObj = m.media as Message["media"];
+          const mentions = this.resolveMentionsInText(m.text || mediaObj?.caption);
+          return {
+            id: m.id,
+            chatId: m.chatId,
+            senderId: m.senderId,
+            senderName: this.resolveMessageSenderName(m.senderId, m.pushName || undefined),
+            timestamp: Number(m.timestamp),
+            type: m.type as MessageType,
+            text: m.text || undefined,
+            media: mediaObj,
+            quotedMessageId: m.quotedMessageId || undefined,
+            quotedMessage: this.formatQuotedMessage(m.quotedMessage, m.chatId),
+            fromMe: m.fromMe,
+            status: (m.status || "pending") as MessageStatus,
+            pushName: m.pushName || undefined,
+            isStarred: m.isStarred,
+            ...(mentions ? { mentions } : {}),
+          };
+        });
     } catch (err) {
       logger.error({ err, chatId }, "Failed to query messages from database");
       return [];
@@ -1208,14 +1362,22 @@ class Store {
       const whereClause: {
         text: { contains: string; mode: "insensitive" };
         type: { notIn: string[] };
-        chatId: { not: string; equals?: string };
+        chatId: { not?: string; equals?: string };
+        NOT?: Array<{ chatId: { endsWith: string } }>;
       } = {
         text: { contains: trimmed, mode: "insensitive" },
         type: { notIn: ["unknown", "reaction"] },
-        chatId: {
-          not: "status@broadcast",
-          ...(options?.chatId ? { equals: options.chatId } : {}),
-        },
+        chatId: options?.chatId
+          ? { equals: this.resolveCanonicalChatId(options.chatId) }
+          : { not: "status@broadcast" },
+        ...(!options?.chatId
+          ? {
+              NOT: [
+                { chatId: { endsWith: "@newsletter" } },
+                { chatId: { endsWith: "@broadcast" } },
+              ],
+            }
+          : {}),
       };
 
       const dbMessages = await prisma.message.findMany({
@@ -1244,6 +1406,8 @@ class Store {
             m.chatId,
             cachedChat?.name || m.chat?.name
           );
+          const mediaObj = m.media as Message["media"];
+          const mentions = this.resolveMentionsInText(m.text || mediaObj?.caption);
 
           return {
             id: m.id,
@@ -1252,8 +1416,8 @@ class Store {
             senderName: this.resolveMessageSenderName(m.senderId, m.pushName || undefined),
             timestamp: Number(m.timestamp),
             type: m.type as MessageType,
-            text: m.text || undefined,
-            media: m.media as Message["media"],
+            text: m.text ? this.replaceMentionsInText(m.text) : undefined,
+            media: mediaObj,
             quotedMessageId: m.quotedMessageId || undefined,
             quotedMessage: this.formatQuotedMessage(m.quotedMessage, m.chatId),
             fromMe: m.fromMe,
@@ -1261,6 +1425,7 @@ class Store {
             pushName: m.pushName || undefined,
             chatName,
             isStarred: m.isStarred,
+            ...(mentions ? { mentions } : {}),
           };
         });
     } catch (err) {
@@ -1276,6 +1441,9 @@ class Store {
       });
       if (!m) return undefined;
 
+      const mediaObj = m.media as Message["media"];
+      const mentions = this.resolveMentionsInText(m.text || mediaObj?.caption);
+
       return {
         id: m.id,
         chatId: m.chatId,
@@ -1284,13 +1452,14 @@ class Store {
         timestamp: Number(m.timestamp),
         type: m.type as MessageType,
         text: m.text || undefined,
-        media: m.media as Message["media"],
+        media: mediaObj,
         quotedMessageId: m.quotedMessageId || undefined,
         quotedMessage: this.formatQuotedMessage(m.quotedMessage, m.chatId),
         fromMe: m.fromMe,
         status: (m.status || "pending") as MessageStatus,
         pushName: m.pushName || undefined,
         isStarred: m.isStarred,
+        ...(mentions ? { mentions } : {}),
       };
     } catch (err) {
       logger.error({ err, messageId }, "Failed to get message from database");

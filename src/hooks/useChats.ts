@@ -5,6 +5,15 @@ import { getSocket } from "@/lib/socket";
 import * as api from "@/lib/api";
 import type { Chat, ChatUpdateEvent } from "@/types";
 
+function isRegularChat(chat: Chat): boolean {
+  return (
+    Boolean(chat?.id) &&
+    chat.id !== "status@broadcast" &&
+    !chat.id.endsWith("@newsletter") &&
+    !chat.id.endsWith("@broadcast")
+  );
+}
+
 /**
  * React hook for the chat list.
  * Fetches initial chats via REST and listens for realtime updates via Socket.IO.
@@ -19,7 +28,7 @@ export function useChats() {
     try {
       const res = await api.getChats();
       if (res.success && res.data) {
-        setChats(res.data);
+        setChats(res.data.filter(isRegularChat));
       }
     } finally {
       setIsLoading(false);
@@ -30,6 +39,9 @@ export function useChats() {
     const socket = getSocket();
 
     function onChatUpdated(data: ChatUpdateEvent) {
+      // Never allow channels (@newsletter) or broadcasts into the regular chat list
+      if (!isRegularChat(data.chat)) return;
+
       setChats((prev) => {
         const index = prev.findIndex((c) => c.id === data.chat.id);
         let updated: Chat[];

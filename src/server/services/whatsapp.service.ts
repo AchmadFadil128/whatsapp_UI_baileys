@@ -34,6 +34,7 @@ import {
   mapMessageStatus,
   unwrapMessage,
   extractParticipant,
+  extractMentionedJids,
   extractJidPairsFromKey,
   extractJidPairsFromMessage,
 } from "@/server/lib/message-transformer";
@@ -42,6 +43,7 @@ import type {
   Chat,
   ConnectionUpdate,
   Message,
+  MediaUploadProgressEvent,
 } from "@/types";
 
 const logger = createLogger("whatsapp-service");
@@ -134,6 +136,13 @@ class WhatsAppService extends EventEmitter {
 
   isConnected(): boolean {
     return this.connectionState === "connected";
+  }
+
+  /**
+   * Emits a real-time media upload progress update to connected Socket.IO clients.
+   */
+  emitMediaUploadProgress(event: MediaUploadProgressEvent): void {
+    this.emit("media:upload-progress", event);
   }
 
   private clearReconnectTimer(): void {
@@ -551,6 +560,11 @@ class WhatsAppService extends EventEmitter {
         const transformed = transformMessage(sent);
         if (transformed) {
           transformed.chatId = store.resolveCanonicalChatId(transformed.chatId);
+          const mentions = store.resolveMentionsInText(
+            transformed.text,
+            extractMentionedJids(sent)
+          );
+          if (mentions) transformed.mentions = mentions;
           await store.addMessage(transformed);
           await store.updateChatLastMessage(transformed.chatId, transformed);
           this.emit("message:sent", { message: transformed });
@@ -573,16 +587,30 @@ class WhatsAppService extends EventEmitter {
     mimetype: string,
     fileName?: string,
     caption?: string,
-    replyToMessageId?: string
+    replyToMessageId?: string,
+    uploadId?: string
   ): Promise<Message | null> {
     if (!this.socket || !this.isConnected()) {
-      throw new Error("WhatsApp is not connected");
+      throw new Error("WhatsApp belum terhubung. Silakan hubungkan ulang sesi WhatsApp.");
     }
+
+    const emitStage = (progress: number, detail: string) => {
+      if (!uploadId) return;
+      this.emitMediaUploadProgress({
+        uploadId,
+        chatId,
+        stage: "uploading_to_whatsapp",
+        progress,
+        detail,
+      });
+    };
 
     try {
       const targetJid = chatId.includes("@")
         ? chatId
         : `${chatId}@s.whatsapp.net`;
+
+      emitStage(25, "Menyiapkan media untuk WhatsApp API...");
 
       let messagePayload: any = {};
       if (mimetype.startsWith("image/")) {
@@ -622,22 +650,39 @@ class WhatsAppService extends EventEmitter {
         }
       }
 
+      emitStage(55, "Mengunggah & mengirim ke WhatsApp API...");
       const sent = await this.socket.sendMessage(targetJid, messagePayload, options);
 
       if (sent) {
+        emitStage(85, "Menyimpan media & memperbarui riwayat chat...");
         if (sent.key?.id && sent.message) {
           this.rawMessages.set(sent.key.id, sent);
         }
         const transformed = transformMessage(sent);
         if (transformed) {
           transformed.chatId = store.resolveCanonicalChatId(transformed.chatId);
+          const mentions = store.resolveMentionsInText(
+            transformed.text || transformed.media?.caption,
+            extractMentionedJids(sent)
+          );
+          if (mentions) transformed.mentions = mentions;
           await store.addMessage(transformed);
           await store.updateChatLastMessage(transformed.chatId, transformed);
           this.emit("message:sent", { message: transformed });
 
           // Cache the media buffer to database
           if (sent.key?.id) {
-            await store.saveMedia(sent.key.id, mimetype, buffer);
+            await store.saveMedia(sent.key.id, mimetype, buffer, fileName, buffer.length);
+          }
+
+          if (uploadId) {
+            this.emitMediaUploadProgress({
+              uploadId,
+              chatId: transformed.chatId,
+              stage: "completed",
+              progress: 100,
+              detail: "Terkirim ke WhatsApp",
+            });
           }
 
           return transformed;
@@ -645,7 +690,7 @@ class WhatsAppService extends EventEmitter {
       }
       return null;
     } catch (error) {
-      logger.error(error, "Failed to send image message");
+      logger.error(error, "Failed to send media message");
       throw error;
     }
   }
@@ -1487,6 +1532,15 @@ class WhatsAppService extends EventEmitter {
         message.senderId = store.resolveCanonicalSenderId(message.senderId);
       }
 
+      // Resolve mention display names server-side (supports LID & PN mentions)
+      const mentions = store.resolveMentionsInText(
+        message.text || message.media?.caption,
+        extractMentionedJids(raw)
+      );
+      if (mentions) {
+        message.mentions = mentions;
+      }
+
       // ─── Status broadcasts: store message but don't update chat list ───
       if (isStatusBroadcast) {
         logger.info(
@@ -1500,15 +1554,20 @@ class WhatsAppService extends EventEmitter {
         continue;
       }
 
-      // ─── Newsletters/Channels: store message but don't update chat list ───
+      // ─── Newsletters/Channels: store message and update channel entry only (excluded from regular chats) ───
       if (isNewsletter) {
         logger.info(
           { channelId: raw.key?.remoteJid, type: message.type },
           "Newsletter message received (excluded from chat list)"
         );
         await store.addMessage(message);
+        await store.updateChatLastMessage(message.chatId, message, type === "notify");
         if (type === "notify") {
           this.emit("message:received", { message });
+          const channelChat = store.getChat(message.chatId);
+          if (channelChat) {
+            this.emit("chat:updated", { chat: channelChat });
+          }
         }
         continue;
       }
@@ -1611,8 +1670,8 @@ class WhatsAppService extends EventEmitter {
     for (const raw of rawChats) {
       if (!raw.id) continue;
       const rawChatId = normalizeJid(raw.id);
-      // Skip status broadcast — not a real chat
-      if (rawChatId === "status@broadcast") continue;
+      // Skip status broadcast and broadcast lists — not regular chats
+      if (rawChatId === "status@broadcast" || rawChatId.endsWith("@broadcast")) continue;
 
       const rawAny = raw as Record<string, unknown>;
       if (typeof rawAny.pnJid === "string") {
@@ -1663,8 +1722,8 @@ class WhatsAppService extends EventEmitter {
     for (const update of updates) {
       if (!update.id) continue;
       const rawChatId = normalizeJid(update.id);
-      // Skip status broadcast — not a real chat
-      if (rawChatId === "status@broadcast") continue;
+      // Skip status broadcast and broadcast lists — not regular chats
+      if (rawChatId === "status@broadcast" || rawChatId.endsWith("@broadcast")) continue;
 
       const rawAny = update as Record<string, unknown>;
       if (typeof rawAny.pnJid === "string") {

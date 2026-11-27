@@ -11,6 +11,7 @@ import type {
   MessageStatusEvent,
   ChatUpdateEvent,
   TypingEvent,
+  MediaUploadProgressEvent,
 } from "@/types";
 
 const logger = createLogger("socket");
@@ -137,6 +138,10 @@ export function initSocketServer(
     io?.emit("whatsapp:connection", {
       state: whatsappService.getConnectionState(),
     });
+  });
+
+  whatsappService.on("media:upload-progress", (data: MediaUploadProgressEvent) => {
+    io?.emit("media:upload-progress", data);
   });
 
   logger.info("Socket.IO server initialized");

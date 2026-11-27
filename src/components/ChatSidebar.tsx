@@ -194,13 +194,25 @@ export default function ChatSidebar({
     );
   }
 
+  const tabScopedChats = useMemo(() => {
+    if (activeTab === "channels") {
+      return chats.filter((c) => c.id.endsWith("@newsletter"));
+    }
+    return chats.filter(
+      (c) =>
+        c.id !== "status@broadcast" &&
+        !c.id.endsWith("@newsletter") &&
+        !c.id.endsWith("@broadcast")
+    );
+  }, [chats, activeTab]);
+
   const activeChats = useMemo(() => {
-    return chats.filter(c => !c.isArchived);
-  }, [chats]);
+    return tabScopedChats.filter((c) => !c.isArchived);
+  }, [tabScopedChats]);
 
   const archivedChats = useMemo(() => {
-    return chats.filter(c => c.isArchived);
-  }, [chats]);
+    return tabScopedChats.filter((c) => c.isArchived);
+  }, [tabScopedChats]);
 
   const totalUnreadChats = useMemo(
     () => activeChats.filter((c) => c.unreadCount > 0 && !c.isMuted).length,

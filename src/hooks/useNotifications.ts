@@ -3,6 +3,7 @@
 import { useEffect, useState, useCallback, useRef } from "react";
 import { getSocket } from "@/lib/socket";
 import { playNotificationSound } from "@/lib/notificationSound";
+import { replaceMentionsWithNames } from "@/lib/message-formatter";
 import type { Chat, MessageEvent } from "@/types";
 
 export interface ToastNotification {
@@ -157,8 +158,10 @@ export function useNotifications({
         message.pushName ||
         message.chatId.replace("@s.whatsapp.net", "").replace("@g.us", "");
 
-      // Format preview snippet
-      let preview = message.text || "";
+      // Format preview snippet (resolve @mentions to contact names)
+      let preview = message.text
+        ? replaceMentionsWithNames(message.text, (id) => message.mentions?.[id])
+        : "";
       if (!preview) {
         switch (message.type) {
           case "image":

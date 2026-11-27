@@ -6,9 +6,14 @@ export async function GET(): Promise<NextResponse<ApiResponse<Chat[]>>> {
   const currentStore = (globalThis as any).__whatsappStore || store;
   const allChats = await currentStore.getChatsFromDb();
 
-  // Filter out status broadcasts and newsletters — they are not regular chats
+  // Filter out status broadcasts, broadcast lists, and newsletters/channels — they are not regular chats
   const chats = allChats
-    .filter((c: Chat) => c.id !== "status@broadcast" && !c.id.endsWith("@newsletter"))
+    .filter(
+      (c: Chat) =>
+        c.id !== "status@broadcast" &&
+        !c.id.endsWith("@newsletter") &&
+        !c.id.endsWith("@broadcast")
+    )
     .map((c: Chat) => {
       const resolved = typeof currentStore.resolveChatName === "function"
         ? currentStore.resolveChatName(c.id, c.name)

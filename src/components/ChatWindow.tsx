@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useLayoutEffect, useRef, useMemo, useState, useCallback } from "react";
-import type { Message, Chat } from "@/types";
+import type { Message, Chat, MediaUploadItem } from "@/types";
 import MessageBubble from "@/components/MessageBubble";
 import MessageInput from "@/components/MessageInput";
 import {
@@ -12,6 +12,8 @@ import {
   GroupIcon,
   ChatsIcon,
   ChevronDownIcon,
+  CloseIcon,
+  DocumentIcon,
 } from "@/components/Icons";
 import { getContactStatus } from "@/lib/api";
 
@@ -24,13 +26,22 @@ interface ChatWindowProps {
   hasMore: boolean;
   highlightedMessageId?: string | null;
   focusTrigger?: number;
-  onSendMessage: (text: string, file?: File, replyToMessageId?: string) => void;
+  uploads?: MediaUploadItem[];
+  onRetryUpload?: (uploadId: string) => void;
+  onDismissUpload?: (uploadId: string) => void;
+  onSendMessage: (text: string, files?: File[], replyToMessageId?: string) => void;
   onLoadMore: () => void;
   onJumpToMessage?: (messageId: string) => void;
   onBack?: () => void;
   onRename?: (newName: string) => void;
   onToggleStar?: (messageId: string) => void;
   onDeleteMessage?: (messageId: string) => void;
+}
+
+function formatUploadBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 /**
@@ -46,6 +57,9 @@ export default function ChatWindow({
   hasMore,
   highlightedMessageId,
   focusTrigger,
+  uploads = [],
+  onRetryUpload,
+  onDismissUpload,
   onSendMessage,
   onLoadMore,
   onJumpToMessage,
@@ -117,6 +131,58 @@ export default function ChatWindow({
       return undefined;
     },
     [chat?.isGroup, chat?.name, aliases, contactsMap, messages]
+  );
+
+  // Resolve contact name for @mentions (always looks up the mentioned contact, not chat name)
+  const resolveMentionName = useCallback(
+    (mentionId: string): string | undefined => {
+      if (!mentionId) return undefined;
+      const cleanId = mentionId.replace(/:(\d+)/, "");
+      const digits = cleanId.split("@")[0];
+
+      if (aliases) {
+        if (aliases[mentionId]) return aliases[mentionId];
+        if (aliases[cleanId]) return aliases[cleanId];
+        if (aliases[digits]) return aliases[digits];
+        if (aliases[`${digits}@s.whatsapp.net`]) return aliases[`${digits}@s.whatsapp.net`];
+        if (aliases[`${digits}@lid`]) return aliases[`${digits}@lid`];
+      }
+
+      if (contactsMap) {
+        if (contactsMap[mentionId]) return contactsMap[mentionId];
+        if (contactsMap[cleanId]) return contactsMap[cleanId];
+        if (contactsMap[digits]) return contactsMap[digits];
+        if (contactsMap[`${digits}@s.whatsapp.net`]) return contactsMap[`${digits}@s.whatsapp.net`];
+        if (contactsMap[`${digits}@lid`]) return contactsMap[`${digits}@lid`];
+      }
+
+      // Check loaded messages for senderName or pushName matching this mention ID
+      const found = messages.find(
+        (m) =>
+          (m.senderId === mentionId ||
+            m.senderId === `${digits}@s.whatsapp.net` ||
+            m.senderId === `${digits}@lid` ||
+            m.senderId.split("@")[0] === digits) &&
+          m.senderName &&
+          m.senderName !== m.senderId &&
+          m.senderName !== digits
+      );
+      if (found?.senderName) return found.senderName.trim();
+
+      const pushFound = messages.find(
+        (m) =>
+          (m.senderId === mentionId ||
+            m.senderId === `${digits}@s.whatsapp.net` ||
+            m.senderId === `${digits}@lid` ||
+            m.senderId.split("@")[0] === digits) &&
+          m.pushName &&
+          m.pushName.trim().length > 0
+      );
+      if (pushFound?.pushName) return pushFound.pushName.trim();
+
+      return undefined;
+    },
+    [aliases, contactsMap, messages]
   );
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -520,6 +586,7 @@ export default function ChatWindow({
               showSender={isGroup}
               chatName={chat.name}
               resolveSenderName={resolveSenderName}
+              resolveMentionName={resolveMentionName}
               onReply={() => setReplyingTo(item.message)}
               onQuotedClick={handleQuotedClick}
               onToggleStar={onToggleStar ? () => onToggleStar(item.message.id) : undefined}
@@ -548,12 +615,149 @@ export default function ChatWindow({
         </button>
       )}
 
+      {/* 2-Stage Media Upload Progress Tray */}
+      {uploads.length > 0 && (
+        <div className="upload-progress-tray" role="status" aria-live="polite">
+          {uploads.length > 1 && (
+            <div className="upload-tray-summary">
+              <span>
+                Mengunggah {uploads.length} file ·{" "}
+                {uploads.filter((u) => u.stage === "completed").length} selesai
+                {uploads.some((u) => u.stage === "failed")
+                  ? ` · ${uploads.filter((u) => u.stage === "failed").length} gagal`
+                  : ""}
+              </span>
+            </div>
+          )}
+          {uploads.map((item) => {
+            const totalPercent =
+              item.stage === "completed"
+                ? 100
+                : item.stage === "uploading_to_server"
+                ? Math.round(item.serverProgress * 0.5)
+                : item.stage === "uploading_to_whatsapp"
+                ? Math.min(99, 50 + Math.round(item.whatsappProgress * 0.5))
+                : Math.round(item.serverProgress * 0.5);
+
+            const stageHeadline =
+              item.stage === "uploading_to_server"
+                ? `Tahap 1/2 · Upload ke Server (${item.serverProgress}%)`
+                : item.stage === "uploading_to_whatsapp"
+                ? `Tahap 2/2 · Kirim ke WhatsApp API (${item.whatsappProgress}%)`
+                : item.stage === "completed"
+                ? "Terkirim ke WhatsApp ✓"
+                : "Gagal mengirim file";
+
+            const serverPillState =
+              item.stage === "uploading_to_server"
+                ? "active"
+                : item.stage === "failed" && item.serverProgress < 100
+                ? "error"
+                : "done";
+
+            const waPillState =
+              item.stage === "uploading_to_whatsapp"
+                ? "active"
+                : item.stage === "completed"
+                ? "done"
+                : item.stage === "failed" && item.serverProgress >= 100
+                ? "error"
+                : "pending";
+
+            return (
+              <div key={item.id} className={`upload-item stage-${item.stage}`}>
+                <div className="upload-item-thumb-wrap">
+                  {item.previewUrl ? (
+                    <img src={item.previewUrl} alt={item.fileName} className="upload-item-thumb" />
+                  ) : (
+                    <div className="upload-item-icon">
+                      <DocumentIcon size={20} />
+                    </div>
+                  )}
+                </div>
+
+                <div className="upload-item-body">
+                  <div className="upload-item-top">
+                    <span className="upload-item-name" title={item.fileName}>
+                      {item.fileName}
+                    </span>
+                    <span className="upload-item-size">{formatUploadBytes(item.fileSize)}</span>
+                  </div>
+
+                  <div className="upload-item-stages">
+                    <span className={`upload-stage-pill ${serverPillState}`}>
+                      1. Server {serverPillState === "done" ? "✓" : serverPillState === "active" ? `${item.serverProgress}%` : serverPillState === "error" ? "✕" : ""}
+                    </span>
+                    <span className="upload-stage-arrow">→</span>
+                    <span className={`upload-stage-pill ${waPillState}`}>
+                      2. WhatsApp API {waPillState === "done" ? "✓" : waPillState === "active" ? `${item.whatsappProgress}%` : waPillState === "error" ? "✕" : "Menunggu"}
+                    </span>
+                  </div>
+
+                  {item.stage !== "failed" ? (
+                    <>
+                      <div className="upload-progress-track">
+                        <div
+                          className={`upload-progress-fill ${item.stage}`}
+                          style={{ width: `${Math.max(4, totalPercent)}%` }}
+                        />
+                      </div>
+                      <div className="upload-item-detail">
+                        {item.detail || stageHeadline}
+                      </div>
+                    </>
+                  ) : (
+                    <div className="upload-item-error">
+                      <span className="upload-error-reason">
+                        Alasan: {item.error || "Terjadi kesalahan saat mengunggah file."}
+                      </span>
+                      <div className="upload-error-actions">
+                        {onRetryUpload && (
+                          <button
+                            type="button"
+                            className="upload-retry-btn"
+                            onClick={() => onRetryUpload(item.id)}
+                          >
+                            Coba Lagi
+                          </button>
+                        )}
+                        {onDismissUpload && (
+                          <button
+                            type="button"
+                            className="upload-dismiss-btn"
+                            onClick={() => onDismissUpload(item.id)}
+                            aria-label="Tutup notifikasi gagal"
+                          >
+                            Tutup
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {onDismissUpload && item.stage !== "failed" && (
+                  <button
+                    type="button"
+                    className="upload-close-icon"
+                    onClick={() => onDismissUpload(item.id)}
+                    aria-label="Sembunyikan"
+                  >
+                    <CloseIcon size={14} />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
       {/* Message Input */}
-      <MessageInput 
+      <MessageInput
         chatId={chat.id}
         focusTrigger={focusTrigger}
-        onSend={(text, file) => {
-          onSendMessage(text, file, replyingTo?.id);
+        onSend={(text, files) => {
+          onSendMessage(text, files, replyingTo?.id);
           setReplyingTo(null);
         }}
         replyingTo={replyingTo}

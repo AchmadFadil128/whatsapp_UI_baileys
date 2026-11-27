@@ -3,6 +3,8 @@
 import { useState } from "react";
 import type { Message } from "@/types";
 import Lightbox from "@/components/Lightbox";
+import FormattedMessageText from "@/components/FormattedMessageText";
+import { replaceMentionsWithNames } from "@/lib/message-formatter";
 import {
   CheckIcon,
   DoubleCheckIcon,
@@ -20,6 +22,7 @@ interface MessageBubbleProps {
   showSender?: boolean;
   chatName?: string;
   resolveSenderName?: (senderJid: string) => string | undefined;
+  resolveMentionName?: (id: string) => string | undefined;
   onReply?: () => void;
   onQuotedClick?: (quotedMessageId: string) => void;
   onToggleStar?: () => void;
@@ -37,6 +40,7 @@ export default function MessageBubble({
   showSender = false,
   chatName,
   resolveSenderName,
+  resolveMentionName,
   onReply,
   onQuotedClick,
   onToggleStar,
@@ -176,8 +180,12 @@ export default function MessageBubble({
       case "text":
         return (
           <div className="message-text">
-            {message.text}
-            <span className="message-spacer" aria-hidden="true" />
+            <FormattedMessageText
+              text={message.text || ""}
+              mentions={message.mentions}
+              resolveMentionName={resolveMentionName}
+              trailingSpacer
+            />
           </div>
         );
       case "image":
@@ -232,7 +240,15 @@ export default function MessageBubble({
             loading="lazy"
           />
         )}
-        {caption && <div className="message-text media-caption">{caption}</div>}
+        {caption && (
+          <div className="message-text media-caption">
+            <FormattedMessageText
+              text={caption}
+              mentions={message.mentions}
+              resolveMentionName={resolveMentionName}
+            />
+          </div>
+        )}
       </div>
     );
   }
@@ -250,7 +266,15 @@ export default function MessageBubble({
           style={{ maxWidth: "100%", borderRadius: "8px", background: "#000" }}
           preload="metadata"
         />
-        {caption && <div className="message-text media-caption">{caption}</div>}
+        {caption && (
+          <div className="message-text media-caption">
+            <FormattedMessageText
+              text={caption}
+              mentions={message.mentions}
+              resolveMentionName={resolveMentionName}
+            />
+          </div>
+        )}
       </div>
     );
   }
@@ -341,7 +365,15 @@ export default function MessageBubble({
           </span>
           <span className="document-card-download" title="Download"><DownloadIcon size={20} /></span>
         </a>
-        {caption && <div className="message-text media-caption">{caption}</div>}
+        {caption && (
+          <div className="message-text media-caption">
+            <FormattedMessageText
+              text={caption}
+              mentions={message.mentions}
+              resolveMentionName={resolveMentionName}
+            />
+          </div>
+        )}
       </div>
     );
   }
@@ -398,7 +430,14 @@ export default function MessageBubble({
               title="Jump to quoted message"
             >
               <div className="message-quoted-sender">{getQuotedSenderDisplay()}</div>
-              <div className="message-quoted-text">{message.quotedMessage.text || "Message"}</div>
+              <div className="message-quoted-text">
+                {message.quotedMessage.text
+                  ? replaceMentionsWithNames(
+                      message.quotedMessage.text,
+                      (id) => message.mentions?.[id] || resolveMentionName?.(id)
+                    )
+                  : "Message"}
+              </div>
             </div>
           )}
           {renderContent()}

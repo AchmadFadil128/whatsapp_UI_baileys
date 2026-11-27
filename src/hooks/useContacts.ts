@@ -28,28 +28,45 @@ export function useContacts() {
 
   const contactsMap = useMemo(() => {
     const map: Record<string, string> = {};
-    for (const c of contacts) {
-      if (c.name && c.name.trim().length > 0) {
-        const name = c.name.trim();
-        // Exact JID
-        map[c.id] = name;
-        // Clean JID without device suffix
-        const cleanId = c.id.replace(/:(\d+)/, "");
-        map[cleanId] = name;
-        // User/digits portion
-        const digits = c.id.split("@")[0].split(":")[0];
-        map[digits] = name;
-        map[`${digits}@s.whatsapp.net`] = name;
-
-        if (c.lid) {
-          map[c.lid] = name;
-          const cleanLid = c.lid.replace(/:(\d+)/, "");
-          map[cleanLid] = name;
-          const lidDigits = c.lid.split("@")[0].split(":")[0];
-          map[lidDigits] = name;
+    const indexJid = (jid: string | undefined, displayName: string, overwrite: boolean) => {
+      if (!jid) return;
+      const cleanId = jid.replace(/:(\d+)/, "");
+      const digits = cleanId.split("@")[0];
+      const keys = [jid, cleanId, digits];
+      if (cleanId.endsWith("@s.whatsapp.net")) {
+        keys.push(`${digits}@s.whatsapp.net`);
+      } else if (cleanId.endsWith("@lid")) {
+        keys.push(`${digits}@lid`);
+      }
+      for (const k of keys) {
+        if (!k) continue;
+        if (overwrite || !map[k]) {
+          map[k] = displayName;
         }
       }
+    };
+
+    // Pass 1: saved address book names take highest priority
+    for (const c of contacts) {
+      const savedName = c.name?.trim();
+      const rawDigits = c.id.split("@")[0].split(":")[0];
+      if (savedName && savedName !== c.id && savedName !== rawDigits) {
+        indexJid(c.id, savedName, true);
+        indexJid(c.lid, savedName, true);
+        indexJid(c.phone, savedName, true);
+      }
     }
+
+    // Pass 2: fallback to pushName / verifiedName for contacts without address-book name
+    for (const c of contacts) {
+      const fallbackName = c.pushName?.trim() || c.verifiedName?.trim();
+      if (fallbackName) {
+        indexJid(c.id, fallbackName, false);
+        indexJid(c.lid, fallbackName, false);
+        indexJid(c.phone, fallbackName, false);
+      }
+    }
+
     return map;
   }, [contacts]);
 
