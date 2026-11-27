@@ -2,6 +2,7 @@
   "name": "whatsapp-ui-baileys",
   "version": "0.1.0",
   "private": true,
+  "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
     "build": "next build",
@@ -12,9 +13,9 @@
     "@better-auth/prisma-adapter": "^1.7.12",
     "@hapi/boom": "^10.0.1",
     "@prisma/client": "^6.19.3",
-    "@whiskeysockets/baileys": "^6.7.24",
+    "@whiskeysockets/baileys": "^7.0.0-rc14",
     "better-auth": "^1.7.12",
-    "next": "^16.4.2",
+    "next": "^16.4.6",
     "pino": "^9.6.0",
     "qrcode": "^1.5.4",
     "react": "^19.1.0",
@@ -35,6 +36,6 @@
   "allowScripts": {
     "esbuild@0.28.2": true,
     "protobufjs@7.6.6": true,
-    "@whiskeysockets/baileys@6.7.24": true
+    "@whiskeysockets/baileys@7.0.0-rc14": true
   }
 }

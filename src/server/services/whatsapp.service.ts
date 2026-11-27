@@ -19,6 +19,7 @@ import makeWASocket, {
   type proto,
   type MinimalMessage,
   type CacheStore,
+  type LIDMapping,
 } from "@whiskeysockets/baileys";
 import { Boom } from "@hapi/boom";
 import { EventEmitter } from "events";
@@ -33,6 +34,8 @@ import {
   mapMessageStatus,
   unwrapMessage,
   extractParticipant,
+  extractJidPairsFromKey,
+  extractJidPairsFromMessage,
 } from "@/server/lib/message-transformer";
 import type {
   WhatsAppConnectionState,
@@ -108,6 +111,15 @@ class WhatsAppService extends EventEmitter {
     useClones: false,
   });
 
+  constructor() {
+    super();
+    // Propagate automatic LID -> PN chat deduplication merges to connected clients
+    store.onChatMerged(({ removedChatId, targetChat }) => {
+      this.emit("chat:deleted", { chatId: removedChatId });
+      this.emit("chat:updated", { chat: targetChat });
+    });
+  }
+
   getConnectionState(): WhatsAppConnectionState {
     return this.connectionState;
   }
@@ -143,7 +155,7 @@ class WhatsAppService extends EventEmitter {
         sock.ev.removeAllListeners("messages.update");
         sock.ev.removeAllListeners("chats.upsert");
         sock.ev.removeAllListeners("chats.update");
-        sock.ev.removeAllListeners("chats.phoneNumberShare");
+        sock.ev.removeAllListeners("lid-mapping.update");
         sock.ev.removeAllListeners("contacts.upsert");
         sock.ev.removeAllListeners("contacts.update");
         sock.ev.removeAllListeners("messaging-history.set");
@@ -296,46 +308,65 @@ class WhatsAppService extends EventEmitter {
 
       // ─── Message Events ──────────────────────────────────
       sock.ev.on("messages.upsert", (event: BaileysEventMap["messages.upsert"]) => {
-        this.handleMessagesUpsert(event);
+        this.handleMessagesUpsert(event).catch((err) => {
+          logger.error(err, "Error handling messages.upsert");
+        });
       });
 
       sock.ev.on("messages.update", (updates: BaileysEventMap["messages.update"]) => {
-        this.handleMessagesUpdate(updates);
+        this.handleMessagesUpdate(updates).catch((err) => {
+          logger.error(err, "Error handling messages.update");
+        });
       });
 
       // ─── Chat Events ─────────────────────────────────────
       sock.ev.on("chats.upsert", (chats: BaileysEventMap["chats.upsert"]) => {
-        this.handleChatsUpsert(chats);
+        this.handleChatsUpsert(chats).catch((err) => {
+          logger.error(err, "Error handling chats.upsert");
+        });
       });
 
       sock.ev.on("chats.update", (updates: BaileysEventMap["chats.update"]) => {
-        this.handleChatsUpdate(updates);
+        this.handleChatsUpdate(updates).catch((err) => {
+          logger.error(err, "Error handling chats.update");
+        });
       });
 
-      sock.ev.on("chats.phoneNumberShare", ({ lid, jid }: { lid: string; jid: string }) => {
-        if (lid && jid) {
-          store.registerLidPn(lid, jid);
-          store.syncChatNamesFromContacts().then(() => {
-            const chat = store.getChat(normalizeJid(lid));
-            if (chat) this.emit("chat:updated", { chat });
-          }).catch(() => {});
+      sock.ev.on("lid-mapping.update", (mapping: LIDMapping) => {
+        if (mapping?.lid && mapping?.pn) {
+          store
+            .registerLidPnAndMerge(mapping.lid, mapping.pn)
+            .then(() => store.syncChatNamesFromContacts())
+            .then(() => {
+              const chat = store.getChat(normalizeJid(mapping.pn));
+              if (chat) this.emit("chat:updated", { chat });
+            })
+            .catch((err) => {
+              logger.error({ err, mapping }, "Error handling lid-mapping.update");
+            });
         }
       });
 
       // ─── Contact Events ──────────────────────────────────
       sock.ev.on("contacts.upsert", (contacts: BaileysEventMap["contacts.upsert"]) => {
-        this.handleContactsUpsert(contacts);
+        this.handleContactsUpsert(contacts).catch((err) => {
+          logger.error(err, "Error handling contacts.upsert");
+        });
       });
 
       sock.ev.on("contacts.update", (updates: BaileysEventMap["contacts.update"]) => {
-        this.handleContactsUpdate(updates);
+        this.handleContactsUpdate(updates).catch((err) => {
+          logger.error(err, "Error handling contacts.update");
+        });
       });
 
       // ─── History Sync ────────────────────────────────────
       sock.ev.on(
         "messaging-history.set",
         (data: BaileysEventMap["messaging-history.set"]) => {
-          this.handleHistorySync(data);
+          this.handleHistorySync(data).catch((err) => {
+            logger.error(err, "Error handling messaging-history.set");
+          });
         }
       );
 
@@ -519,8 +550,9 @@ class WhatsAppService extends EventEmitter {
         }
         const transformed = transformMessage(sent);
         if (transformed) {
-          store.addMessage(transformed);
-          store.updateChatLastMessage(transformed.chatId, transformed);
+          transformed.chatId = store.resolveCanonicalChatId(transformed.chatId);
+          await store.addMessage(transformed);
+          await store.updateChatLastMessage(transformed.chatId, transformed);
           this.emit("message:sent", { message: transformed });
           return transformed;
         }
@@ -598,13 +630,14 @@ class WhatsAppService extends EventEmitter {
         }
         const transformed = transformMessage(sent);
         if (transformed) {
-          store.addMessage(transformed);
-          store.updateChatLastMessage(transformed.chatId, transformed);
+          transformed.chatId = store.resolveCanonicalChatId(transformed.chatId);
+          await store.addMessage(transformed);
+          await store.updateChatLastMessage(transformed.chatId, transformed);
           this.emit("message:sent", { message: transformed });
 
           // Cache the media buffer to database
           if (sent.key?.id) {
-            store.saveMedia(sent.key.id, mimetype, buffer);
+            await store.saveMedia(sent.key.id, mimetype, buffer);
           }
 
           return transformed;
@@ -1022,7 +1055,21 @@ class WhatsAppService extends EventEmitter {
       const results = await this.socket.onWhatsApp(jid);
       const first = results?.[0];
       if (!first) return null;
-      return { exists: Boolean(first.exists), jid: first.jid, lid: (first as any).lid || undefined };
+
+      let lid: string | undefined;
+      if (first.exists && first.jid) {
+        try {
+          const resolvedLid = await this.socket.signalRepository?.lidMapping?.getLIDForPN(first.jid);
+          if (resolvedLid) {
+            lid = normalizeJid(resolvedLid);
+            await store.registerLidPnAndMerge(lid, normalizeJid(first.jid));
+          }
+        } catch (lidErr) {
+          logger.debug({ lidErr, jid: first.jid }, "Could not resolve LID for checked number");
+        }
+      }
+
+      return { exists: Boolean(first.exists), jid: normalizeJid(first.jid), lid };
     } catch (error) {
       logger.error({ error, jidOrNumber }, "Failed to check if JID exists on WhatsApp");
       return null;
@@ -1134,15 +1181,14 @@ class WhatsAppService extends EventEmitter {
         logger.warn(err, "Failed to set default presence to unavailable");
       });
 
-      // Sync chat names from stored contacts
-      store.syncChatNamesFromContacts().catch((err) => {
-        logger.error(err, "Failed to sync chat names from contacts");
-      });
-
-      // Automatically synchronize contact LIDs and resolve chat names in the background
-      this.syncContactLids().catch((err) => {
-        logger.error(err, "Failed to synchronize contact LIDs");
-      });
+      // Seed Baileys v7 LID mapping store with persisted mappings from PostgreSQL
+      this.seedBaileysLidMappings()
+        .then(() => store.deduplicateMappedChats())
+        .then(() => store.syncChatNamesFromContacts())
+        .then(() => this.syncContactLids())
+        .catch((err) => {
+          logger.error(err, "Failed post-connect LID and contact synchronization");
+        });
       return;
     }
 
@@ -1163,7 +1209,7 @@ class WhatsAppService extends EventEmitter {
           oldSocket.ev.removeAllListeners("messages.update");
           oldSocket.ev.removeAllListeners("chats.upsert");
           oldSocket.ev.removeAllListeners("chats.update");
-          oldSocket.ev.removeAllListeners("chats.phoneNumberShare");
+          oldSocket.ev.removeAllListeners("lid-mapping.update");
           oldSocket.ev.removeAllListeners("contacts.upsert");
           oldSocket.ev.removeAllListeners("contacts.update");
           oldSocket.ev.removeAllListeners("messaging-history.set");
@@ -1227,72 +1273,150 @@ class WhatsAppService extends EventEmitter {
   }
 
   /**
-   * Automatically resolves and synchronizes LIDs for all saved address book contacts
-   * using Baileys onWhatsApp USync queries in small throttled batches.
+   * Seeds Baileys v7's internal LIDMappingStore with persisted mappings from PostgreSQL
+   * so Baileys can resolve PN <-> LID immediately across restarts or fresh sessions.
    */
-  async syncContactLids(): Promise<number> {
+  private async seedBaileysLidMappings(): Promise<void> {
+    if (!this.socket?.signalRepository?.lidMapping) return;
+    const allMappings = store.getAllLidMappings();
+    const pairs: LIDMapping[] = Object.entries(allMappings).map(([lid, pn]) => ({ lid, pn }));
+    if (pairs.length === 0) return;
+
+    try {
+      await this.socket.signalRepository.lidMapping.storeLIDPNMappings(pairs);
+      logger.info({ count: pairs.length }, "Seeded Baileys LID mapping store from PostgreSQL");
+    } catch (err) {
+      logger.warn({ err }, "Failed to seed Baileys LID mapping store");
+    }
+  }
+
+  /**
+   * Attempts to resolve an @lid JID to its @s.whatsapp.net PN via Baileys v7's
+   * signalRepository.lidMapping if not already mapped in our store.
+   */
+  private async ensureLidMappingFromBaileys(jid: string | null | undefined): Promise<void> {
+    if (!jid) return;
+    const normalized = normalizeJid(jid);
+    if (!normalized.endsWith("@lid")) return;
+    if (store.getPnForLid(normalized)) return;
+    if (!this.socket?.signalRepository?.lidMapping) return;
+
+    try {
+      const pn = await this.socket.signalRepository.lidMapping.getPNForLID(normalized);
+      if (pn) {
+        await store.registerLidPnAndMerge(normalized, normalizeJid(pn));
+      }
+    } catch (err) {
+      logger.debug({ err, lid: normalized }, "Could not look up PN for LID in Baileys store");
+    }
+  }
+
+  /**
+   * Automatically resolves and synchronizes LIDs/PNs for saved address book contacts
+   * and unmapped @lid chats using Baileys v7's native signalRepository.lidMapping.
+   */
+  async syncContactLids(): Promise<{
+    syncedChats: number;
+    mergedChats: number;
+    newlyMapped: number;
+  }> {
+    await store.reloadContactsFromDb().catch((err) => {
+      logger.warn({ err }, "Failed to reload contacts from DB before LID sync");
+    });
+
     if (!this.socket || !this.isConnected()) {
-      logger.warn("Cannot sync contact LIDs: socket is not connected");
-      return 0;
+      logger.warn("Cannot sync contact LIDs via socket: not connected (running local dedupe/sync only)");
+      const mergedChats = await store.deduplicateMappedChats();
+      const syncedChats = await store.syncChatNamesFromContacts();
+      return { syncedChats, mergedChats, newlyMapped: 0 };
     }
 
+    const lidMapping = this.socket.signalRepository?.lidMapping;
+    let newlyMapped = 0;
+
+    // 1. Resolve any unmapped @lid chats from Baileys' internal LID mapping cache
+    if (lidMapping) {
+      const unmappedLidChats = store
+        .getChats()
+        .map((c) => c.id)
+        .filter((id) => id.endsWith("@lid") && !store.getPnForLid(id));
+
+      if (unmappedLidChats.length > 0) {
+        try {
+          const resolvedPns = await lidMapping.getPNsForLIDs(unmappedLidChats);
+          if (resolvedPns && resolvedPns.length > 0) {
+            for (const pair of resolvedPns) {
+              if (pair.lid && pair.pn) {
+                const isNew = await store.registerLidPnAndMerge(pair.lid, pair.pn);
+                if (isNew) newlyMapped++;
+              }
+            }
+          }
+        } catch (err) {
+          logger.warn({ err }, "Failed to batch-resolve PNs for LID chats");
+        }
+      }
+    }
+
+    // 2. Resolve LIDs for saved PN contacts via Baileys v7 lidMapping.getLIDsForPNs (USync)
     const contacts = store.getContacts();
-    // Only resolve contacts that have a saved phone number (@s.whatsapp.net) and a name
     const pnContacts = contacts.filter(
       (c) => c.id.endsWith("@s.whatsapp.net") && c.name && c.name.trim().length > 0
     );
-
-    // Filter to those that don't already have an LID mapping
     const toResolve = pnContacts.filter((c) => !store.getLidForPn(c.id));
 
     logger.info(
       { totalPnContacts: pnContacts.length, toResolveCount: toResolve.length },
-      "Starting contact LID synchronization"
+      "Starting contact LID synchronization (Baileys v7)"
     );
 
-    if (toResolve.length === 0) {
-      const synced = await store.syncChatNamesFromContacts();
-      return synced;
-    }
+    if (lidMapping && toResolve.length > 0) {
+      const BATCH_SIZE = 25;
+      for (let i = 0; i < toResolve.length; i += BATCH_SIZE) {
+        if (!this.socket || !this.isConnected()) {
+          logger.warn("Stopping contact LID sync: socket disconnected");
+          break;
+        }
 
-    let newlyMapped = 0;
-    const BATCH_SIZE = 25;
+        const batch = toResolve.slice(i, i + BATCH_SIZE);
+        const pns = batch.map((c) => c.id);
 
-    for (let i = 0; i < toResolve.length; i += BATCH_SIZE) {
-      if (!this.socket || !this.isConnected()) {
-        logger.warn("Stopping contact LID sync: socket disconnected");
-        break;
-      }
-
-      const batch = toResolve.slice(i, i + BATCH_SIZE);
-      const jids = batch.map((c) => c.id);
-
-      try {
-        const results = await this.socket.onWhatsApp(...jids);
-        if (results && results.length > 0) {
-          for (const res of results) {
-            if (res.exists && res.lid) {
-              const lid = normalizeJid(String(res.lid));
-              const pn = normalizeJid(res.jid);
-              store.registerLidPn(lid, pn);
-              newlyMapped++;
+        try {
+          const results = await lidMapping.getLIDsForPNs(pns);
+          if (results && results.length > 0) {
+            for (const pair of results) {
+              if (pair.lid && pair.pn) {
+                const isNew = await store.registerLidPnAndMerge(pair.lid, pair.pn);
+                if (isNew) newlyMapped++;
+              }
             }
           }
+        } catch (batchErr) {
+          logger.warn({ batchErr, batchIndex: i }, "Error during getLIDsForPNs batch query");
         }
-      } catch (batchErr) {
-        logger.warn({ batchErr, batchIndex: i }, "Error during onWhatsApp batch query");
-      }
 
-      // Small throttle between batches so we don't saturate WhatsApp rate limits
-      await new Promise((resolve) => setTimeout(resolve, 350));
+        await new Promise((resolve) => setTimeout(resolve, 350));
+      }
     }
 
-    logger.info({ newlyMapped }, "Completed contact LID synchronization");
-    const synced = await store.syncChatNamesFromContacts();
-    return synced;
+    const mergedChats = await store.deduplicateMappedChats();
+    const syncedChats = await store.syncChatNamesFromContacts();
+
+    logger.info(
+      { newlyMapped, mergedChats, syncedChats },
+      "Completed contact LID synchronization"
+    );
+
+    if (syncedChats > 0 || mergedChats > 0 || newlyMapped > 0) {
+      this.emit("history:synced", { count: syncedChats + mergedChats });
+    }
+
+    return { syncedChats, mergedChats, newlyMapped };
   }
 
-  private handleMessagesUpsert(event: BaileysEventMap["messages.upsert"]): void {
+  private async handleMessagesUpsert(
+    event: BaileysEventMap["messages.upsert"]
+  ): Promise<void> {
     const { messages, type } = event;
 
     for (const raw of messages) {
@@ -1304,18 +1428,32 @@ class WhatsAppService extends EventEmitter {
       const isNewsletter = raw.key?.remoteJid?.endsWith("@newsletter") ?? false;
       const isReaction = !!raw.message?.reactionMessage;
 
-      // Extract sender PN / LID mappings if present on message key
-      const rawKeyAny = raw.key as any;
-      if (rawKeyAny?.senderLid && rawKeyAny?.senderPn) {
-        store.registerLidPn(rawKeyAny.senderLid, rawKeyAny.senderPn);
+      // Extract LID <-> PN mappings from Baileys v7 remoteJidAlt/participantAlt and legacy fields
+      const jidPairs = extractJidPairsFromMessage(raw);
+      for (const pair of jidPairs) {
+        await store.registerLidPnAndMerge(pair.lid, pair.pn);
       }
+
+      // If remoteJid is an unmapped @lid, check Baileys v7's internal LID mapping store before saving
+      if (!isStatusBroadcast && !isNewsletter && raw.key?.remoteJid) {
+        await this.ensureLidMappingFromBaileys(raw.key.remoteJid);
+      }
+
       // Upsert contact pushName for message sender (supports 1-on-1 chats and group participants)
       const isGroupChat = raw.key?.remoteJid?.endsWith("@g.us");
       const participantJid = extractParticipant(raw);
-      const senderJid = isGroupChat ? participantJid : (raw.key?.participant || raw.key?.remoteJid);
-      if (raw.pushName && senderJid && !senderJid.endsWith("@g.us") && senderJid !== "status@broadcast") {
-        store.upsertContact({
-          id: normalizeJid(senderJid),
+      const rawSenderJid = isGroupChat
+        ? participantJid
+        : (raw.key?.participant || raw.key?.remoteJid);
+      if (
+        raw.pushName &&
+        rawSenderJid &&
+        !rawSenderJid.endsWith("@g.us") &&
+        rawSenderJid !== "status@broadcast"
+      ) {
+        const canonicalSenderJid = store.resolveCanonicalChatId(rawSenderJid);
+        await store.upsertContact({
+          id: canonicalSenderJid,
           pushName: raw.pushName.trim(),
         });
       }
@@ -1341,6 +1479,14 @@ class WhatsAppService extends EventEmitter {
       const message = transformMessage(raw);
       if (!message) continue;
 
+      // Canonicalize chatId & senderId so LID/PN never split messages across duplicate chats
+      if (!isStatusBroadcast && !isNewsletter) {
+        message.chatId = store.resolveCanonicalChatId(message.chatId);
+      }
+      if (!message.fromMe && !isGroupChat && !isStatusBroadcast && !isNewsletter) {
+        message.senderId = store.resolveCanonicalSenderId(message.senderId);
+      }
+
       // ─── Status broadcasts: store message but don't update chat list ───
       if (isStatusBroadcast) {
         logger.info(
@@ -1360,7 +1506,7 @@ class WhatsAppService extends EventEmitter {
           { channelId: raw.key?.remoteJid, type: message.type },
           "Newsletter message received (excluded from chat list)"
         );
-        store.addMessage(message);
+        await store.addMessage(message);
         if (type === "notify") {
           this.emit("message:received", { message });
         }
@@ -1368,8 +1514,8 @@ class WhatsAppService extends EventEmitter {
       }
 
       // ─── Regular chat messages ───
-      store.addMessage(message);
-      store.updateChatLastMessage(message.chatId, message, type === "notify");
+      await store.addMessage(message);
+      await store.updateChatLastMessage(message.chatId, message, type === "notify");
 
       // Preemptively cache sticker media so it survives restarts
       if (message.type === "sticker") {
@@ -1389,18 +1535,24 @@ class WhatsAppService extends EventEmitter {
     }
   }
 
-  private handleMessagesUpdate(
+  private async handleMessagesUpdate(
     updates: BaileysEventMap["messages.update"]
-  ): void {
+  ): Promise<void> {
     for (const update of updates) {
       if (!update.key?.id || !update.key?.remoteJid) continue;
 
-      const chatId = normalizeJid(update.key.remoteJid);
+      const jidPairs = extractJidPairsFromKey(update.key);
+      for (const pair of jidPairs) {
+        await store.registerLidPnAndMerge(pair.lid, pair.pn);
+      }
+      await this.ensureLidMappingFromBaileys(update.key.remoteJid);
+
+      const chatId = store.resolveCanonicalChatId(normalizeJid(update.key.remoteJid));
       const messageId = update.key.id;
 
       if (update.update?.status) {
         const status = mapMessageStatus(update.update.status);
-        store.updateMessageStatus(chatId, messageId, status);
+        await store.updateMessageStatus(chatId, messageId, status);
         this.emit("message:updated", { messageId, chatId, status });
       }
 
@@ -1424,9 +1576,14 @@ class WhatsAppService extends EventEmitter {
 
         const transformed = transformMessage(existingRaw);
         if (transformed) {
-          const existingDbMsg = store.getMessage(chatId, messageId);
-          store.addMessage(transformed);
-          store.updateChatLastMessage(chatId, transformed, false);
+          transformed.chatId = chatId;
+          if (!transformed.fromMe && !chatId.endsWith("@g.us") && chatId !== "status@broadcast") {
+            transformed.senderId = store.resolveCanonicalSenderId(transformed.senderId);
+          }
+
+          const existingDbMsg = await store.getMessage(chatId, messageId);
+          await store.addMessage(transformed);
+          await store.updateChatLastMessage(chatId, transformed, false);
 
           if (!existingDbMsg) {
             this.emit("message:received", { message: transformed });
@@ -1448,21 +1605,30 @@ class WhatsAppService extends EventEmitter {
     }
   }
 
-  private handleChatsUpsert(rawChats: BaileysEventMap["chats.upsert"]): void {
+  private async handleChatsUpsert(
+    rawChats: BaileysEventMap["chats.upsert"]
+  ): Promise<void> {
     for (const raw of rawChats) {
-      const chatId = normalizeJid(raw.id);
+      if (!raw.id) continue;
+      const rawChatId = normalizeJid(raw.id);
       // Skip status broadcast — not a real chat
-      if (chatId === "status@broadcast") continue;
+      if (rawChatId === "status@broadcast") continue;
 
-      const rawAny = raw as any;
-      if (rawAny.pnJid) {
-        store.registerLidPn(chatId, rawAny.pnJid);
+      const rawAny = raw as Record<string, unknown>;
+      if (typeof rawAny.pnJid === "string") {
+        await store.registerLidPnAndMerge(rawChatId, rawAny.pnJid);
       }
-      if (rawAny.lidJid) {
-        store.registerLidPn(rawAny.lidJid, chatId);
+      if (typeof rawAny.lidJid === "string") {
+        await store.registerLidPnAndMerge(rawAny.lidJid, rawChatId);
       }
+      await this.ensureLidMappingFromBaileys(rawChatId);
 
-      const chatName = raw.name || rawAny.displayName || store.getContactName(chatId) || chatId.split("@")[0];
+      const chatId = store.resolveCanonicalChatId(rawChatId);
+      const chatName =
+        raw.name ||
+        (typeof rawAny.displayName === "string" ? rawAny.displayName : undefined) ||
+        store.getContactName(chatId) ||
+        chatId.split("@")[0];
 
       const chat: Chat = {
         id: chatId,
@@ -1473,47 +1639,55 @@ class WhatsAppService extends EventEmitter {
         isGroup: chatId.endsWith("@g.us"),
         isArchived: Boolean(raw.archived),
         isPinned: Boolean(raw.pinned),
-        isMuted: Boolean((raw as any).mute || (raw as any).muteEndTime),
+        isMuted: Boolean(rawAny.mute || rawAny.muteEndTime),
       };
-      store.upsertChat(chat);
-      this.emit("chat:updated", { chat });
+      await store.upsertChat(chat);
+      const savedChat = store.getChat(chatId) || chat;
+      this.emit("chat:updated", { chat: savedChat });
 
       // Opportunistically fetch low-res profile picture in background
-      if (!chat.profilePicUrl) {
+      if (!savedChat.profilePicUrl) {
         this.getProfilePictureUrl(chatId).then((url) => {
           if (url) {
-            chat.profilePicUrl = url;
-            this.emit("chat:updated", { chat });
+            const refreshed = store.getChat(chatId);
+            if (refreshed) this.emit("chat:updated", { chat: refreshed });
           }
         }).catch(() => {});
       }
     }
   }
 
-  private handleChatsUpdate(updates: BaileysEventMap["chats.update"]): void {
+  private async handleChatsUpdate(
+    updates: BaileysEventMap["chats.update"]
+  ): Promise<void> {
     for (const update of updates) {
       if (!update.id) continue;
-      const chatId = normalizeJid(update.id);
+      const rawChatId = normalizeJid(update.id);
       // Skip status broadcast — not a real chat
-      if (chatId === "status@broadcast") continue;
+      if (rawChatId === "status@broadcast") continue;
 
-      const rawAny = update as any;
-      if (rawAny.pnJid) {
-        store.registerLidPn(chatId, rawAny.pnJid);
+      const rawAny = update as Record<string, unknown>;
+      if (typeof rawAny.pnJid === "string") {
+        await store.registerLidPnAndMerge(rawChatId, rawAny.pnJid);
       }
-      if (rawAny.lidJid) {
-        store.registerLidPn(rawAny.lidJid, chatId);
+      if (typeof rawAny.lidJid === "string") {
+        await store.registerLidPnAndMerge(rawAny.lidJid, rawChatId);
       }
+      await this.ensureLidMappingFromBaileys(rawChatId);
 
+      const chatId = store.resolveCanonicalChatId(rawChatId);
       const existing = store.getChat(chatId);
       if (existing) {
         if (update.name) existing.name = update.name;
-        else if (rawAny.displayName) existing.name = rawAny.displayName;
+        else if (typeof rawAny.displayName === "string") existing.name = rawAny.displayName;
         if (update.unreadCount !== undefined && update.unreadCount !== null) {
           existing.unreadCount = update.unreadCount;
         }
         if (update.conversationTimestamp) {
-          existing.lastMessageTimestamp = Number(update.conversationTimestamp);
+          existing.lastMessageTimestamp = Math.max(
+            existing.lastMessageTimestamp || 0,
+            Number(update.conversationTimestamp)
+          );
         }
         if (update.archived !== undefined) {
           existing.isArchived = Boolean(update.archived);
@@ -1521,72 +1695,97 @@ class WhatsAppService extends EventEmitter {
         if (update.pinned !== undefined) {
           existing.isPinned = Boolean(update.pinned);
         }
-        const muteVal = (update as any).mute ?? (update as any).muteEndTime;
+        const muteVal = rawAny.mute ?? rawAny.muteEndTime;
         if (muteVal !== undefined) {
           existing.isMuted = Boolean(muteVal);
         }
-        store.upsertChat(existing);
-        this.emit("chat:updated", { chat: existing });
+        await store.upsertChat(existing);
+        this.emit("chat:updated", { chat: store.getChat(chatId) || existing });
       }
     }
   }
 
-  private handleContactsUpsert(
-    contacts: BaileysEventMap["contacts.upsert"]
-  ): void {
-    for (const raw of contacts) {
-      const contactId = normalizeJid(raw.id);
-      const rawAny = raw as any;
-      if (rawAny.lid && rawAny.jid) {
-        store.registerLidPn(rawAny.lid, rawAny.jid);
-      } else if (raw.id.endsWith("@lid") && rawAny.jid) {
-        store.registerLidPn(raw.id, rawAny.jid);
-      } else if (raw.id.endsWith("@s.whatsapp.net") && rawAny.lid) {
-        store.registerLidPn(rawAny.lid, raw.id);
-      }
+  private async extractAndRegisterContactMapping(raw: {
+    id?: string;
+    lid?: string;
+    phoneNumber?: string;
+    jid?: string;
+  }): Promise<void> {
+    const pnCandidate = raw.phoneNumber || raw.jid;
+    const lidCandidate = raw.lid;
 
-      store.upsertContact({
+    if (lidCandidate && pnCandidate) {
+      await store.registerLidPnAndMerge(lidCandidate, pnCandidate);
+    } else if (raw.id?.endsWith("@lid") && pnCandidate) {
+      await store.registerLidPnAndMerge(raw.id, pnCandidate);
+    } else if (raw.id?.endsWith("@s.whatsapp.net") && lidCandidate) {
+      await store.registerLidPnAndMerge(lidCandidate, raw.id);
+    }
+  }
+
+  private async handleContactsUpsert(
+    contacts: BaileysEventMap["contacts.upsert"]
+  ): Promise<void> {
+    for (const raw of contacts) {
+      if (!raw.id) continue;
+      const contactId = normalizeJid(raw.id);
+      const rawAny = raw as unknown as Record<string, unknown>;
+      const pnCandidate =
+        raw.phoneNumber || (typeof rawAny.jid === "string" ? rawAny.jid : undefined);
+      const lidCandidate = raw.lid;
+
+      await this.extractAndRegisterContactMapping({
         id: contactId,
+        lid: lidCandidate,
+        phoneNumber: pnCandidate,
+      });
+
+      const canonicalId = store.resolveCanonicalChatId(contactId);
+      await store.upsertContact({
+        id: canonicalId,
         name: raw.name?.trim() || undefined,
         pushName: raw.notify?.trim() || undefined,
         verifiedName: raw.verifiedName?.trim() || undefined,
-        lid: rawAny.lid ? normalizeJid(rawAny.lid) : undefined,
-        phone: rawAny.jid ? normalizeJid(rawAny.jid) : undefined,
+        lid: lidCandidate ? normalizeJid(lidCandidate) : undefined,
+        phone: pnCandidate ? normalizeJid(pnCandidate) : undefined,
       });
 
       // Update chat name if we now know the contact name
-      const chat = store.getChat(contactId);
+      const chat = store.getChat(canonicalId);
       if (chat) {
         this.emit("chat:updated", { chat });
       }
     }
   }
 
-  private handleContactsUpdate(
+  private async handleContactsUpdate(
     updates: BaileysEventMap["contacts.update"]
-  ): void {
+  ): Promise<void> {
     for (const update of updates) {
       if (!update.id) continue;
       const contactId = normalizeJid(update.id);
-      const rawAny = update as any;
-      if (rawAny.lid && rawAny.jid) {
-        store.registerLidPn(rawAny.lid, rawAny.jid);
-      } else if (update.id.endsWith("@lid") && rawAny.jid) {
-        store.registerLidPn(update.id, rawAny.jid);
-      } else if (update.id.endsWith("@s.whatsapp.net") && rawAny.lid) {
-        store.registerLidPn(rawAny.lid, update.id);
-      }
+      const rawAny = update as unknown as Record<string, unknown>;
+      const pnCandidate =
+        update.phoneNumber || (typeof rawAny.jid === "string" ? rawAny.jid : undefined);
+      const lidCandidate = update.lid;
 
-      store.upsertContact({
+      await this.extractAndRegisterContactMapping({
         id: contactId,
+        lid: lidCandidate,
+        phoneNumber: pnCandidate,
+      });
+
+      const canonicalId = store.resolveCanonicalChatId(contactId);
+      await store.upsertContact({
+        id: canonicalId,
         name: update.name?.trim() || undefined,
         pushName: update.notify?.trim() || undefined,
         verifiedName: update.verifiedName?.trim() || undefined,
-        lid: rawAny.lid ? normalizeJid(rawAny.lid) : undefined,
-        phone: rawAny.jid ? normalizeJid(rawAny.jid) : undefined,
+        lid: lidCandidate ? normalizeJid(lidCandidate) : undefined,
+        phone: pnCandidate ? normalizeJid(pnCandidate) : undefined,
       });
 
-      const chat = store.getChat(contactId);
+      const chat = store.getChat(canonicalId);
       if (chat) {
         this.emit("chat:updated", { chat });
       }
@@ -1596,13 +1795,22 @@ class WhatsAppService extends EventEmitter {
   private async handleHistorySync(
     data: BaileysEventMap["messaging-history.set"]
   ): Promise<void> {
-    const { chats, contacts, messages: syncMessages, syncType, progress, isLatest } = data;
+    const {
+      chats,
+      contacts,
+      messages: syncMessages,
+      lidPnMappings,
+      syncType,
+      progress,
+      isLatest,
+    } = data;
 
     logger.info(
       {
         syncType,
         progress,
         isLatest,
+        lidPnMappings: lidPnMappings?.length || 0,
         chats: chats?.length || 0,
         contacts: contacts?.length || 0,
         messages: syncMessages?.length || 0,
@@ -1610,48 +1818,66 @@ class WhatsAppService extends EventEmitter {
       "Processing history sync batch"
     );
 
-    // 1. Process contacts
+    // 0. Process Baileys v7 lidPnMappings FIRST so all subsequent chats & messages canonicalize cleanly
+    if (lidPnMappings && lidPnMappings.length > 0) {
+      for (const pair of lidPnMappings) {
+        if (pair.lid && pair.pn) {
+          await store.registerLidPnAndMerge(pair.lid, pair.pn);
+        }
+      }
+    }
+
+    // 1. Process contacts (including Baileys v7 phoneNumber & lid fields)
     if (contacts && contacts.length > 0) {
       for (const raw of contacts) {
         if (!raw.id) continue;
         const contactId = normalizeJid(raw.id);
-        const rawAny = raw as any;
-        if (rawAny.lid && rawAny.jid) {
-          store.registerLidPn(rawAny.lid, rawAny.jid);
-        } else if (raw.id.endsWith("@lid") && rawAny.jid) {
-          store.registerLidPn(raw.id, rawAny.jid);
-        } else if (raw.id.endsWith("@s.whatsapp.net") && rawAny.lid) {
-          store.registerLidPn(rawAny.lid, raw.id);
-        }
+        const rawAny = raw as unknown as Record<string, unknown>;
+        const pnCandidate =
+          raw.phoneNumber || (typeof rawAny.jid === "string" ? rawAny.jid : undefined);
+        const lidCandidate = raw.lid;
 
-        await store.upsertContact({
+        await this.extractAndRegisterContactMapping({
           id: contactId,
+          lid: lidCandidate,
+          phoneNumber: pnCandidate,
+        });
+
+        const canonicalId = store.resolveCanonicalChatId(contactId);
+        await store.upsertContact({
+          id: canonicalId,
           name: raw.name?.trim() || undefined,
           pushName: raw.notify?.trim() || undefined,
           verifiedName: raw.verifiedName?.trim() || undefined,
-          lid: rawAny.lid ? normalizeJid(rawAny.lid) : undefined,
-          phone: rawAny.jid ? normalizeJid(rawAny.jid) : undefined,
+          lid: lidCandidate ? normalizeJid(lidCandidate) : undefined,
+          phone: pnCandidate ? normalizeJid(pnCandidate) : undefined,
         });
       }
     }
 
-    // 2. Process chats
+    // 2. Process chats (register mappings & canonicalize IDs before upserting)
     if (chats && chats.length > 0) {
       for (const raw of chats) {
         if (!raw.id) continue;
-        const chatId = normalizeJid(raw.id);
-        if (chatId === STATUS_BROADCAST_JID) continue;
+        const rawChatId = normalizeJid(raw.id);
+        if (rawChatId === STATUS_BROADCAST_JID) continue;
 
-        const rawAny = raw as any;
-        if (rawAny.pnJid) {
-          store.registerLidPn(chatId, rawAny.pnJid);
+        const rawAny = raw as unknown as Record<string, unknown>;
+        if (typeof rawAny.pnJid === "string") {
+          await store.registerLidPnAndMerge(rawChatId, rawAny.pnJid);
         }
-        if (rawAny.lidJid) {
-          store.registerLidPn(rawAny.lidJid, chatId);
+        if (typeof rawAny.lidJid === "string") {
+          await store.registerLidPnAndMerge(rawAny.lidJid, rawChatId);
         }
+        await this.ensureLidMappingFromBaileys(rawChatId);
 
+        const chatId = store.resolveCanonicalChatId(rawChatId);
         const contactName = store.getContactName(chatId);
-        const chatName = raw.name || rawAny.displayName || contactName || chatId.split("@")[0];
+        const chatName =
+          raw.name ||
+          (typeof rawAny.displayName === "string" ? rawAny.displayName : undefined) ||
+          contactName ||
+          chatId.split("@")[0];
 
         await store.upsertChat({
           id: chatId,
@@ -1662,14 +1888,14 @@ class WhatsAppService extends EventEmitter {
           isGroup: chatId.endsWith("@g.us"),
           isArchived: Boolean(raw.archived),
           isPinned: Boolean(raw.pinned),
-          isMuted: Boolean((raw as any).mute || (raw as any).muteEndTime),
+          isMuted: Boolean(rawAny.mute || rawAny.muteEndTime),
         });
         // Opportunistically queue low-res avatar fetch in background
         this.getProfilePictureUrl(chatId).catch(() => {});
       }
     }
 
-    // 3. Process messages
+    // 3. Process messages (extract LID/PN pairs from keys & canonicalize before persisting)
     let processedMessages = 0;
     if (syncMessages && syncMessages.length > 0) {
       for (const raw of syncMessages) {
@@ -1677,10 +1903,26 @@ class WhatsAppService extends EventEmitter {
           this.rawMessages.set(raw.key.id, raw);
         }
         const isStatusBroadcast = raw.key?.remoteJid === STATUS_BROADCAST_JID;
+        const isNewsletter = raw.key?.remoteJid?.endsWith("@newsletter") ?? false;
         if (isStatusBroadcast && this.isRevokeMessage(raw)) continue;
+
+        const jidPairs = extractJidPairsFromMessage(raw);
+        for (const pair of jidPairs) {
+          await store.registerLidPnAndMerge(pair.lid, pair.pn);
+        }
+        if (!isStatusBroadcast && !isNewsletter && raw.key?.remoteJid) {
+          await this.ensureLidMappingFromBaileys(raw.key.remoteJid);
+        }
 
         const message = transformMessage(raw);
         if (!message) continue;
+
+        if (!isStatusBroadcast && !isNewsletter) {
+          message.chatId = store.resolveCanonicalChatId(message.chatId);
+          if (!message.fromMe && !message.chatId.endsWith("@g.us")) {
+            message.senderId = store.resolveCanonicalSenderId(message.senderId);
+          }
+        }
 
         if (isStatusBroadcast) {
           this.persistStatus(raw, message);
@@ -1688,17 +1930,21 @@ class WhatsAppService extends EventEmitter {
         }
 
         await store.addMessage(message);
-        // For history sync, isNewIncoming is false (does not increment unreadCount)
-        await store.updateChatLastMessage(message.chatId, message, false);
+        if (!isNewsletter) {
+          // For history sync, isNewIncoming is false (does not increment unreadCount)
+          await store.updateChatLastMessage(message.chatId, message, false);
+        }
         processedMessages++;
       }
     }
 
-    // 4. Synchronize chat names from contacts
+    // 4. Deduplicate any newly mapped LID/PN chats and synchronize chat names from contacts
+    await store.deduplicateMappedChats();
     await store.syncChatNamesFromContacts();
 
     logger.info(
       {
+        lidPnMappingsProcessed: lidPnMappings?.length || 0,
         chatsProcessed: chats?.length || 0,
         contactsProcessed: contacts?.length || 0,
         messagesProcessed: processedMessages,
@@ -1717,11 +1963,11 @@ class WhatsAppService extends EventEmitter {
   private handlePresenceUpdate(
     presence: BaileysEventMap["presence.update"]
   ): void {
-    const chatId = normalizeJid(presence.id);
+    const chatId = store.resolveCanonicalChatId(normalizeJid(presence.id));
     const presences = presence.presences;
 
     for (const [participantJid, presenceData] of Object.entries(presences)) {
-      const senderId = normalizeJid(participantJid);
+      const senderId = store.resolveCanonicalSenderId(normalizeJid(participantJid));
       const isTyping =
         presenceData.lastKnownPresence === "composing" ||
         presenceData.lastKnownPresence === "recording";

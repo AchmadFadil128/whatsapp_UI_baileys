@@ -7,6 +7,12 @@ import { resolveContactDisplayName, formatPhoneNumber } from "@/server/lib/conta
 import { normalizeJid } from "@/server/lib/message-transformer";
 
 const logger = createLogger("store");
+const CIPHERTEXT_PLACEHOLDER = "Waiting for this message. This may take a while.";
+
+export interface ChatMergedEvent {
+  removedChatId: string;
+  targetChat: Chat;
+}
 
 /**
  * PostgreSQL-backed Store for chats, messages, contacts, and media.
@@ -18,6 +24,8 @@ class Store {
   private contacts: Map<string, Contact> = new Map();
   private lidToPn: Map<string, string> = new Map();
   private pnToLid: Map<string, string> = new Map();
+  private mergingLids: Map<string, Promise<boolean>> = new Map();
+  private chatMergedListeners: Set<(event: ChatMergedEvent) => void> = new Set();
   private pendingMappingSave: NodeJS.Timeout | null = null;
   private userJid?: string;
   private userLid?: string;
@@ -69,8 +77,12 @@ class Store {
         if (mappingSetting?.value && typeof mappingSetting.value === "object") {
           for (const [lid, pn] of Object.entries(mappingSetting.value as Record<string, string>)) {
             if (typeof lid === "string" && typeof pn === "string") {
-              this.lidToPn.set(lid, pn);
-              this.pnToLid.set(pn, lid);
+              const normLid = normalizeJid(lid.trim());
+              const normPn = normalizeJid(pn.trim());
+              if (normLid.endsWith("@lid") && normPn.endsWith("@s.whatsapp.net")) {
+                this.lidToPn.set(normLid, normPn);
+                this.pnToLid.set(normPn, normLid);
+              }
             }
           }
         }
@@ -96,38 +108,91 @@ class Store {
         { chats: this.chats.size, contacts: this.contacts.size, lidMappings: this.lidToPn.size },
         "Loaded store from PostgreSQL"
       );
+
+      // Heal any duplicate @lid / @s.whatsapp.net chats already in the database
+      const merged = await this.deduplicateMappedChats();
+      if (merged > 0) {
+        logger.info({ merged }, "Deduplicated mapped LID/PN chats during store init");
+      }
     } catch (err) {
       logger.error(err, "Error loading store from PostgreSQL");
     }
   }
 
+  // ─── Chat Merge Subscription & Canonical JID Resolution ───
+
+  onChatMerged(listener: (event: ChatMergedEvent) => void): () => void {
+    this.chatMergedListeners.add(listener);
+    return () => {
+      this.chatMergedListeners.delete(listener);
+    };
+  }
+
+  private emitChatMerged(event: ChatMergedEvent): void {
+    for (const listener of this.chatMergedListeners) {
+      try {
+        listener(event);
+      } catch (err) {
+        logger.error({ err }, "Error in chatMerged listener");
+      }
+    }
+  }
+
+  /**
+   * Resolves a chat JID to its canonical ID.
+   * For 1-on-1 chats, Phone Number JID (@s.whatsapp.net) is canonical whenever a LID->PN mapping exists.
+   * Groups, newsletters, broadcasts, and unmapped LIDs remain unchanged.
+   */
+  resolveCanonicalChatId(jid: string): string {
+    if (!jid) return "";
+    const normalized = normalizeJid(jid);
+    if (
+      normalized === "status@broadcast" ||
+      normalized.endsWith("@g.us") ||
+      normalized.endsWith("@newsletter") ||
+      normalized.endsWith("@broadcast")
+    ) {
+      return normalized;
+    }
+    if (normalized.endsWith("@lid")) {
+      return this.lidToPn.get(normalized) || normalized;
+    }
+    return normalized;
+  }
+
+  /**
+   * Resolves a message sender JID to its canonical PN JID if known.
+   */
+  resolveCanonicalSenderId(senderId: string): string {
+    if (!senderId || senderId === "me" || senderId === "unknown" || senderId.endsWith("@g.us")) {
+      return senderId;
+    }
+    return this.resolveCanonicalChatId(senderId);
+  }
+
   // ─── LID <-> PN Mapping ───────────────────────────────────
 
-  registerLidPn(rawLid: string, rawPn: string): void {
-    if (!rawLid || !rawPn) return;
-    let lid = rawLid.trim();
-    let pn = rawPn.trim();
+  private normalizeLidPnPair(rawLid: string, rawPn: string): { lid: string; pn: string } | null {
+    if (!rawLid || !rawPn) return null;
+    let lid = normalizeJid(rawLid.trim());
+    let pn = normalizeJid(rawPn.trim());
     if (lid.endsWith("@s.whatsapp.net") && pn.endsWith("@lid")) {
       const tmp = lid;
       lid = pn;
       pn = tmp;
     }
     if (!lid.endsWith("@lid") || !pn.endsWith("@s.whatsapp.net")) {
-      return;
+      return null;
     }
+    return { lid, pn };
+  }
 
-    if (this.lidToPn.get(lid) === pn && this.pnToLid.get(pn) === lid) {
-      return;
-    }
-
-    this.lidToPn.set(lid, pn);
-    this.pnToLid.set(pn, lid);
-
-    // Debounced persist to prisma.setting
+  private scheduleLidMappingSave(): void {
     if (this.pendingMappingSave) {
       clearTimeout(this.pendingMappingSave);
     }
     this.pendingMappingSave = setTimeout(async () => {
+      this.pendingMappingSave = null;
       try {
         const obj: Record<string, string> = {};
         for (const [l, p] of this.lidToPn) {
@@ -143,14 +208,274 @@ class Store {
         logger.error({ err }, "Failed to persist LID-to-PN mappings");
       }
     }, 1000);
+    // Allow process/tests to exit without waiting for debounced persistence timer
+    this.pendingMappingSave.unref?.();
+  }
+
+  registerLidPn(rawLid: string, rawPn: string): boolean {
+    const pair = this.normalizeLidPnPair(rawLid, rawPn);
+    if (!pair) return false;
+    const { lid, pn } = pair;
+
+    const alreadyMapped = this.lidToPn.get(lid) === pn && this.pnToLid.get(pn) === lid;
+    if (!alreadyMapped) {
+      this.lidToPn.set(lid, pn);
+      this.pnToLid.set(pn, lid);
+      this.scheduleLidMappingSave();
+    }
+
+    // If a duplicate @lid chat exists in memory, trigger async merge into canonical PN chat
+    if (this.chats.has(lid)) {
+      this.mergeLidChatIntoPn(lid, pn).catch((err) => {
+        logger.error({ err, lid, pn }, "Failed to auto-merge LID chat into PN chat");
+      });
+    }
+
+    return !alreadyMapped;
+  }
+
+  /**
+   * Registers a LID <-> PN mapping and awaits merging any existing @lid chat
+   * into the canonical @s.whatsapp.net chat before returning.
+   */
+  async registerLidPnAndMerge(rawLid: string, rawPn: string): Promise<boolean> {
+    const pair = this.normalizeLidPnPair(rawLid, rawPn);
+    if (!pair) return false;
+    const { lid, pn } = pair;
+
+    const alreadyMapped = this.lidToPn.get(lid) === pn && this.pnToLid.get(pn) === lid;
+    if (!alreadyMapped) {
+      this.lidToPn.set(lid, pn);
+      this.pnToLid.set(pn, lid);
+      this.scheduleLidMappingSave();
+    }
+
+    if (this.chats.has(lid) || this.isInitialized) {
+      await this.mergeLidChatIntoPn(lid, pn);
+    }
+
+    return !alreadyMapped;
+  }
+
+  /**
+   * Atomically merges a @lid chat (and all of its messages) into its canonical @s.whatsapp.net chat.
+   * Prevents duplicate chats when WhatsApp alternates between LID and PN JIDs across sessions/syncs.
+   */
+  async mergeLidChatIntoPn(rawLid: string, rawPn: string): Promise<boolean> {
+    const pair = this.normalizeLidPnPair(rawLid, rawPn);
+    if (!pair) return false;
+    const { lid, pn } = pair;
+
+    const existingMerge = this.mergingLids.get(lid);
+    if (existingMerge) {
+      return existingMerge;
+    }
+
+    const mergePromise = this.performMergeLidChatIntoPn(lid, pn).finally(() => {
+      this.mergingLids.delete(lid);
+    });
+    this.mergingLids.set(lid, mergePromise);
+    return mergePromise;
+  }
+
+  private isValidPreview(text: string | null | undefined): text is string {
+    return Boolean(
+      text &&
+      text.trim().length > 0 &&
+      !text.startsWith("[Event:") &&
+      text !== "Unsupported message" &&
+      text !== "[unknown]"
+    );
+  }
+
+  private mergeChatMetadata(lidChat: Chat, pnChat: Chat | undefined, pn: string): Chat {
+    const lidTs = lidChat.lastMessageTimestamp || 0;
+    const pnTs = pnChat?.lastMessageTimestamp || 0;
+    const lidIsNewer = lidTs >= pnTs;
+
+    const preferredLastMessage = lidIsNewer
+      ? (this.isValidPreview(lidChat.lastMessage)
+          ? lidChat.lastMessage
+          : this.isValidPreview(pnChat?.lastMessage)
+          ? pnChat!.lastMessage
+          : "")
+      : (this.isValidPreview(pnChat?.lastMessage)
+          ? pnChat!.lastMessage
+          : this.isValidPreview(lidChat.lastMessage)
+          ? lidChat.lastMessage
+          : "");
+
+    const mergedTimestamp = Math.max(lidTs, pnTs);
+    const preferredName = this.resolveChatName(pn, pnChat?.name || lidChat.name);
+
+    return {
+      id: pn,
+      name: preferredName,
+      lastMessage: preferredLastMessage,
+      lastMessageTimestamp: mergedTimestamp,
+      unreadCount: Math.max(pnChat?.unreadCount || 0, lidChat.unreadCount || 0),
+      isGroup: false,
+      isArchived: lidIsNewer ? Boolean(lidChat.isArchived) : Boolean(pnChat?.isArchived),
+      isMuted: Boolean(pnChat?.isMuted || lidChat.isMuted),
+      isPinned: Boolean(pnChat?.isPinned || lidChat.isPinned),
+      profilePicUrl: pnChat?.profilePicUrl || lidChat.profilePicUrl,
+    };
+  }
+
+  private async performMergeLidChatIntoPn(lid: string, pn: string): Promise<boolean> {
+    const memLidChat = this.chats.get(lid);
+    const memPnChat = this.chats.get(pn);
+
+    // Fast path when store is not connected to PostgreSQL (e.g. unit tests)
+    if (!this.isInitialized) {
+      if (!memLidChat) return false;
+      const merged = this.mergeChatMetadata(memLidChat, memPnChat, pn);
+      this.chats.delete(lid);
+      this.chats.set(pn, merged);
+      this.emitChatMerged({ removedChatId: lid, targetChat: merged });
+      return true;
+    }
+
+    try {
+      const dbLidChat = await prisma.chat.findUnique({ where: { id: lid } });
+      if (!dbLidChat) {
+        if (memLidChat) {
+          this.chats.delete(lid);
+        }
+        return false;
+      }
+
+      const dbPnChat = await prisma.chat.findUnique({ where: { id: pn } });
+
+      const lidChatObj: Chat = {
+        id: dbLidChat.id,
+        name: dbLidChat.name,
+        lastMessage: dbLidChat.lastMessage || "",
+        lastMessageTimestamp: Number(dbLidChat.lastMessageTimestamp),
+        unreadCount: dbLidChat.unreadCount,
+        isGroup: dbLidChat.isGroup,
+        isArchived: dbLidChat.isArchived,
+        isMuted: dbLidChat.isMuted,
+        isPinned: dbLidChat.isPinned,
+        profilePicUrl: dbLidChat.profilePicUrl || undefined,
+      };
+      const pnChatObj: Chat | undefined = dbPnChat
+        ? {
+            id: dbPnChat.id,
+            name: dbPnChat.name,
+            lastMessage: dbPnChat.lastMessage || "",
+            lastMessageTimestamp: Number(dbPnChat.lastMessageTimestamp),
+            unreadCount: dbPnChat.unreadCount,
+            isGroup: dbPnChat.isGroup,
+            isArchived: dbPnChat.isArchived,
+            isMuted: dbPnChat.isMuted,
+            isPinned: dbPnChat.isPinned,
+            profilePicUrl: dbPnChat.profilePicUrl || undefined,
+          }
+        : undefined;
+
+      const merged = this.mergeChatMetadata(lidChatObj, pnChatObj, pn);
+
+      let movedMessages = 0;
+      await prisma.$transaction(async (tx) => {
+        // Recompute accurate lastMessage from the latest valid message across both chats if preview is missing
+        if (!this.isValidPreview(merged.lastMessage)) {
+          const latestMsg = await tx.message.findFirst({
+            where: {
+              chatId: { in: [lid, pn] },
+              type: { notIn: ["unknown", "reaction"] },
+            },
+            orderBy: { timestamp: "desc" },
+          });
+          if (latestMsg) {
+            merged.lastMessage = latestMsg.text || `[${latestMsg.type}]`;
+            merged.lastMessageTimestamp = Math.max(
+              merged.lastMessageTimestamp,
+              Number(latestMsg.timestamp)
+            );
+          }
+        }
+
+        // 1. Ensure canonical PN chat exists with merged metadata
+        await tx.chat.upsert({
+          where: { id: pn },
+          create: {
+            id: pn,
+            name: merged.name,
+            lastMessage: merged.lastMessage || null,
+            lastMessageTimestamp: BigInt(merged.lastMessageTimestamp || 0),
+            unreadCount: merged.unreadCount,
+            isGroup: false,
+            isArchived: Boolean(merged.isArchived),
+            isMuted: Boolean(merged.isMuted),
+            isPinned: Boolean(merged.isPinned),
+            profilePicUrl: merged.profilePicUrl || null,
+          },
+          update: {
+            name: merged.name,
+            lastMessage: merged.lastMessage || null,
+            lastMessageTimestamp: BigInt(merged.lastMessageTimestamp || 0),
+            unreadCount: merged.unreadCount,
+            isArchived: Boolean(merged.isArchived),
+            isMuted: Boolean(merged.isMuted),
+            isPinned: Boolean(merged.isPinned),
+            profilePicUrl: merged.profilePicUrl || null,
+          },
+        });
+
+        // 2. Re-parent all messages from LID chat to canonical PN chat
+        const moved = await tx.message.updateMany({
+          where: { chatId: lid },
+          data: { chatId: pn },
+        });
+        movedMessages = moved.count;
+
+        // 3. Normalize 1-on-1 senderId from LID to PN inside the merged chat
+        await tx.message.updateMany({
+          where: { chatId: pn, senderId: lid },
+          data: { senderId: pn },
+        });
+
+        // 4. Delete the duplicate LID chat row (safe now that all messages were moved)
+        await tx.chat.delete({ where: { id: lid } });
+      });
+
+      this.chats.delete(lid);
+      this.chats.set(pn, merged);
+      this.emitChatMerged({ removedChatId: lid, targetChat: merged });
+
+      logger.info(
+        { removedChatId: lid, targetChatId: pn, movedMessages },
+        "Merged duplicate LID chat into canonical PN chat"
+      );
+      return true;
+    } catch (err) {
+      logger.error({ err, lid, pn }, "Failed to merge LID chat into PN chat in database");
+      return false;
+    }
+  }
+
+  /**
+   * Scans all known LID -> PN mappings and merges any existing @lid chats into canonical @s.whatsapp.net chats.
+   */
+  async deduplicateMappedChats(): Promise<number> {
+    let mergedCount = 0;
+    const entries = Array.from(this.lidToPn.entries());
+    for (const [lid, pn] of entries) {
+      if (this.chats.has(lid)) {
+        const merged = await this.mergeLidChatIntoPn(lid, pn);
+        if (merged) mergedCount++;
+      }
+    }
+    return mergedCount;
   }
 
   getPnForLid(lid: string): string | undefined {
-    return this.lidToPn.get(lid);
+    return this.lidToPn.get(normalizeJid(lid));
   }
 
   getLidForPn(pn: string): string | undefined {
-    return this.pnToLid.get(pn);
+    return this.pnToLid.get(normalizeJid(pn));
   }
 
   getAllLidMappings(): Record<string, string> {
@@ -315,44 +640,82 @@ class Store {
   // ─── Chats ────────────────────────────────────────────────
 
   async upsertChat(chat: Chat): Promise<void> {
-    const existing = this.chats.get(chat.id);
-    const updated = existing ? { ...existing, ...chat } : chat;
-    this.chats.set(chat.id, updated);
+    const canonicalId = this.resolveCanonicalChatId(chat.id);
+    const existing = this.chats.get(canonicalId);
+
+    const incomingTs = chat.lastMessageTimestamp || 0;
+    const existingTs = existing?.lastMessageTimestamp || 0;
+    const mergedTs = Math.max(existingTs, incomingTs);
+
+    // Preserve existing valid lastMessage preview instead of wiping it with "" during history sync / chats.upsert
+    const incomingPreview = this.isValidPreview(chat.lastMessage) ? chat.lastMessage : undefined;
+    const existingPreview = this.isValidPreview(existing?.lastMessage) ? existing!.lastMessage : undefined;
+    const mergedLastMessage =
+      incomingTs >= existingTs
+        ? (incomingPreview ?? existingPreview ?? "")
+        : (existingPreview ?? incomingPreview ?? "");
+
+    const resolvedName = this.resolveChatName(
+      canonicalId,
+      chat.name && chat.name !== chat.id && chat.name !== chat.id.split("@")[0]
+        ? chat.name
+        : existing?.name
+    );
+
+    const mergedUnread =
+      existing && incomingTs < existingTs && (chat.unreadCount || 0) === 0
+        ? existing.unreadCount
+        : (chat.unreadCount ?? existing?.unreadCount ?? 0);
+
+    const updated: Chat = {
+      id: canonicalId,
+      name: resolvedName,
+      lastMessage: mergedLastMessage,
+      lastMessageTimestamp: mergedTs,
+      unreadCount: mergedUnread,
+      isGroup: Boolean(chat.isGroup || canonicalId.endsWith("@g.us")),
+      isArchived: chat.isArchived !== undefined ? Boolean(chat.isArchived) : existing?.isArchived,
+      isMuted: chat.isMuted !== undefined ? Boolean(chat.isMuted) : existing?.isMuted,
+      isPinned: chat.isPinned !== undefined ? Boolean(chat.isPinned) : existing?.isPinned,
+      profilePicUrl: chat.profilePicUrl || existing?.profilePicUrl,
+    };
+    this.chats.set(canonicalId, updated);
 
     try {
       await prisma.chat.upsert({
-        where: { id: chat.id },
+        where: { id: canonicalId },
         create: {
-          id: chat.id,
-          name: chat.name,
-          lastMessage: chat.lastMessage || null,
-          lastMessageTimestamp: BigInt(chat.lastMessageTimestamp || 0),
-          unreadCount: chat.unreadCount || 0,
-          isGroup: Boolean(chat.isGroup),
-          isArchived: Boolean(chat.isArchived),
-          isMuted: Boolean(chat.isMuted),
-          isPinned: Boolean(chat.isPinned),
-          profilePicUrl: chat.profilePicUrl || null,
+          id: canonicalId,
+          name: updated.name,
+          lastMessage: updated.lastMessage || null,
+          lastMessageTimestamp: BigInt(updated.lastMessageTimestamp || 0),
+          unreadCount: updated.unreadCount || 0,
+          isGroup: Boolean(updated.isGroup),
+          isArchived: Boolean(updated.isArchived),
+          isMuted: Boolean(updated.isMuted),
+          isPinned: Boolean(updated.isPinned),
+          profilePicUrl: updated.profilePicUrl || null,
         },
         update: {
-          name: chat.name,
-          lastMessage: chat.lastMessage || null,
-          lastMessageTimestamp: BigInt(chat.lastMessageTimestamp || 0),
-          unreadCount: chat.unreadCount || 0,
-          isGroup: Boolean(chat.isGroup),
-          isArchived: chat.isArchived !== undefined ? Boolean(chat.isArchived) : undefined,
-          isMuted: chat.isMuted !== undefined ? Boolean(chat.isMuted) : undefined,
-          isPinned: chat.isPinned !== undefined ? Boolean(chat.isPinned) : undefined,
-          profilePicUrl: chat.profilePicUrl || undefined,
+          name: updated.name,
+          lastMessage: updated.lastMessage || null,
+          lastMessageTimestamp: BigInt(updated.lastMessageTimestamp || 0),
+          unreadCount: updated.unreadCount || 0,
+          isGroup: Boolean(updated.isGroup),
+          isArchived: updated.isArchived !== undefined ? Boolean(updated.isArchived) : undefined,
+          isMuted: updated.isMuted !== undefined ? Boolean(updated.isMuted) : undefined,
+          isPinned: updated.isPinned !== undefined ? Boolean(updated.isPinned) : undefined,
+          profilePicUrl: updated.profilePicUrl || undefined,
         },
       });
     } catch (err) {
-      logger.error({ err, chatId: chat.id }, "Failed to upsert chat to database");
+      logger.error({ err, chatId: canonicalId }, "Failed to upsert chat to database");
     }
   }
 
   getChat(chatId: string): Chat | undefined {
-    const chat = this.chats.get(chatId);
+    const canonicalId = this.resolveCanonicalChatId(chatId);
+    const chat = this.chats.get(canonicalId) || this.chats.get(chatId);
     if (!chat) return undefined;
     return {
       ...chat,
@@ -361,25 +724,28 @@ class Store {
   }
 
   getChats(): Chat[] {
-    return Array.from(this.chats.values())
-      .map((c) => {
-        const resolvedName = this.resolveChatName(c.id, c.name);
-        return {
-          ...c,
-          name: resolvedName,
-          lastMessage:
-            c.lastMessage?.startsWith("[Event:") ||
-            c.lastMessage === "Unsupported message" ||
-            c.lastMessage === "[unknown]"
-              ? ""
-              : c.lastMessage,
-        };
-      })
-      .sort((a, b) => {
-        if (a.isPinned && !b.isPinned) return -1;
-        if (!a.isPinned && b.isPinned) return 1;
-        return b.lastMessageTimestamp - a.lastMessageTimestamp;
-      });
+    const deduped = new Map<string, Chat>();
+    for (const c of this.chats.values()) {
+      const canonicalId = this.resolveCanonicalChatId(c.id);
+      const existing = deduped.get(canonicalId);
+      const normalizedChat: Chat = {
+        ...c,
+        id: canonicalId,
+        name: this.resolveChatName(canonicalId, c.name),
+        lastMessage: this.isValidPreview(c.lastMessage) ? c.lastMessage : "",
+      };
+      if (!existing) {
+        deduped.set(canonicalId, normalizedChat);
+      } else {
+        deduped.set(canonicalId, this.mergeChatMetadata(normalizedChat, existing, canonicalId));
+      }
+    }
+
+    return Array.from(deduped.values()).sort((a, b) => {
+      if (a.isPinned && !b.isPinned) return -1;
+      if (!a.isPinned && b.isPinned) return 1;
+      return b.lastMessageTimestamp - a.lastMessageTimestamp;
+    });
   }
 
   async getChatsFromDb(): Promise<Chat[]> {
@@ -387,17 +753,13 @@ class Store {
       const dbChats = await prisma.chat.findMany({
         orderBy: [{ isPinned: "desc" }, { lastMessageTimestamp: "desc" }],
       });
-      return dbChats.map((c) => {
-        const resolvedName = this.resolveChatName(c.id, c.name);
-        return {
-          id: c.id,
-          name: resolvedName,
-          lastMessage:
-            c.lastMessage?.startsWith("[Event:") ||
-            c.lastMessage === "Unsupported message" ||
-            c.lastMessage === "[unknown]"
-              ? ""
-              : c.lastMessage || "",
+      const deduped = new Map<string, Chat>();
+      for (const c of dbChats) {
+        const canonicalId = this.resolveCanonicalChatId(c.id);
+        const mapped: Chat = {
+          id: canonicalId,
+          name: this.resolveChatName(canonicalId, c.name),
+          lastMessage: this.isValidPreview(c.lastMessage) ? c.lastMessage : "",
           lastMessageTimestamp: Number(c.lastMessageTimestamp),
           unreadCount: c.unreadCount,
           isGroup: c.isGroup,
@@ -406,6 +768,17 @@ class Store {
           isPinned: c.isPinned,
           profilePicUrl: c.profilePicUrl || undefined,
         };
+        const existing = deduped.get(canonicalId);
+        if (!existing) {
+          deduped.set(canonicalId, mapped);
+        } else {
+          deduped.set(canonicalId, this.mergeChatMetadata(mapped, existing, canonicalId));
+        }
+      }
+      return Array.from(deduped.values()).sort((a, b) => {
+        if (a.isPinned && !b.isPinned) return -1;
+        if (!a.isPinned && b.isPinned) return 1;
+        return b.lastMessageTimestamp - a.lastMessageTimestamp;
       });
     } catch (err) {
       logger.error(err, "Failed to query chats from database, fallback to cache");
@@ -414,7 +787,7 @@ class Store {
   }
 
   async updateChatLastMessage(
-    chatId: string,
+    rawChatId: string,
     message: Message,
     isNewIncoming = false
   ): Promise<void> {
@@ -427,8 +800,10 @@ class Store {
       return;
     }
 
+    const chatId = this.resolveCanonicalChatId(rawChatId);
     const lastMessageText = message.text || `[${message.type}]`;
     const lastTimestamp = message.timestamp;
+    const isCiphertextStub = message.text === CIPHERTEXT_PLACEHOLDER;
 
     const chat = this.chats.get(chatId);
     let unreadCount = 0;
@@ -436,8 +811,12 @@ class Store {
     if (chat) {
       const isNewer =
         !chat.lastMessageTimestamp || lastTimestamp >= chat.lastMessageTimestamp;
-      if (isNewer) {
+      const shouldUpdatePreview =
+        isNewer && (!isCiphertextStub || !this.isValidPreview(chat.lastMessage));
+      if (shouldUpdatePreview) {
         chat.lastMessage = lastMessageText;
+        chat.lastMessageTimestamp = lastTimestamp;
+      } else if (isNewer) {
         chat.lastMessageTimestamp = lastTimestamp;
       }
       if (isNewIncoming && !message.fromMe) {
@@ -446,14 +825,24 @@ class Store {
       unreadCount = chat.unreadCount;
 
       try {
-        await prisma.chat.update({
+        await prisma.chat.upsert({
           where: { id: chatId },
-          data: {
-            ...(isNewer
+          create: {
+            id: chatId,
+            name: chat.name,
+            lastMessage: chat.lastMessage || lastMessageText,
+            lastMessageTimestamp: BigInt(chat.lastMessageTimestamp || lastTimestamp),
+            unreadCount,
+            isGroup: chatId.endsWith("@g.us"),
+          },
+          update: {
+            ...(shouldUpdatePreview
               ? {
                   lastMessage: lastMessageText,
                   lastMessageTimestamp: BigInt(lastTimestamp),
                 }
+              : isNewer
+              ? { lastMessageTimestamp: BigInt(lastTimestamp) }
               : {}),
             unreadCount,
           },
@@ -501,7 +890,8 @@ class Store {
     }
   }
 
-  async markChatRead(chatId: string): Promise<void> {
+  async markChatRead(rawChatId: string): Promise<void> {
+    const chatId = this.resolveCanonicalChatId(rawChatId);
     const chat = this.chats.get(chatId);
     if (chat) {
       chat.unreadCount = 0;
@@ -520,7 +910,8 @@ class Store {
   /**
    * Toggles the archived state for a chat.
    */
-  async archiveChat(chatId: string, isArchived: boolean): Promise<void> {
+  async archiveChat(rawChatId: string, isArchived: boolean): Promise<void> {
+    const chatId = this.resolveCanonicalChatId(rawChatId);
     const chat = this.chats.get(chatId);
     if (chat) {
       chat.isArchived = isArchived;
@@ -539,7 +930,8 @@ class Store {
   /**
    * Toggles the muted state for a chat.
    */
-  async muteChat(chatId: string, isMuted: boolean): Promise<void> {
+  async muteChat(rawChatId: string, isMuted: boolean): Promise<void> {
+    const chatId = this.resolveCanonicalChatId(rawChatId);
     const chat = this.chats.get(chatId);
     if (chat) {
       chat.isMuted = isMuted;
@@ -558,7 +950,8 @@ class Store {
   /**
    * Toggles the pinned state for a chat.
    */
-  async pinChat(chatId: string, isPinned: boolean): Promise<void> {
+  async pinChat(rawChatId: string, isPinned: boolean): Promise<void> {
+    const chatId = this.resolveCanonicalChatId(rawChatId);
     const chat = this.chats.get(chatId);
     if (chat) {
       chat.isPinned = isPinned;
@@ -577,11 +970,15 @@ class Store {
   /**
    * Deletes a chat from cache and database (cascades messages).
    */
-  async deleteChat(chatId: string): Promise<void> {
+  async deleteChat(rawChatId: string): Promise<void> {
+    const chatId = this.resolveCanonicalChatId(rawChatId);
     this.chats.delete(chatId);
+    if (rawChatId !== chatId) {
+      this.chats.delete(rawChatId);
+    }
     try {
       await prisma.chat.deleteMany({
-        where: { id: chatId },
+        where: { id: { in: Array.from(new Set([chatId, rawChatId])) } },
       });
     } catch (err) {
       logger.error({ err, chatId }, "Failed to delete chat in database");
@@ -591,7 +988,8 @@ class Store {
   /**
    * Updates low-res profile picture URL for a chat.
    */
-  async updateChatProfilePicUrl(chatId: string, profilePicUrl: string): Promise<void> {
+  async updateChatProfilePicUrl(rawChatId: string, profilePicUrl: string): Promise<void> {
+    const chatId = this.resolveCanonicalChatId(rawChatId);
     const chat = this.chats.get(chatId);
     if (chat) {
       chat.profilePicUrl = profilePicUrl;
@@ -618,6 +1016,13 @@ class Store {
       return;
     }
 
+    // Canonicalize chatId and 1-on-1 senderId so LID/PN never split messages across duplicate chats
+    const canonicalChatId = this.resolveCanonicalChatId(message.chatId);
+    message.chatId = canonicalChatId;
+    if (!message.fromMe && !canonicalChatId.endsWith("@g.us") && canonicalChatId !== "status@broadcast") {
+      message.senderId = this.resolveCanonicalSenderId(message.senderId);
+    }
+
     // Ensure quoted message senderName is populated using contact resolution
     if (message.quotedMessage) {
       message.quotedMessage.senderName = this.resolveQuotedSenderName(
@@ -636,29 +1041,42 @@ class Store {
     }
 
     try {
-      // Ensure parent chat exists in database before inserting foreign-key message
-      const chatExists = await prisma.chat.findUnique({
-        where: { id: message.chatId },
-        select: { id: true },
-      });
-
-      if (!chatExists) {
-        await prisma.chat.create({
-          data: {
-            id: message.chatId,
-            name: message.pushName || message.chatId.split("@")[0],
-            isGroup: message.chatId.endsWith("@g.us"),
-            lastMessage: message.text || `[${message.type}]`,
-            lastMessageTimestamp: BigInt(message.timestamp),
-          },
+      // Ensure parent chat exists in database (race-safe upsert) before inserting foreign-key message
+      if (!this.chats.has(canonicalChatId)) {
+        const initialName = this.resolveChatName(
+          canonicalChatId,
+          message.pushName || canonicalChatId.split("@")[0]
+        );
+        this.chats.set(canonicalChatId, {
+          id: canonicalChatId,
+          name: initialName,
+          lastMessage: message.text || `[${message.type}]`,
+          lastMessageTimestamp: message.timestamp,
+          unreadCount: 0,
+          isGroup: canonicalChatId.endsWith("@g.us"),
         });
       }
+
+      const cachedChat = this.chats.get(canonicalChatId);
+      await prisma.chat.upsert({
+        where: { id: canonicalChatId },
+        create: {
+          id: canonicalChatId,
+          name: cachedChat?.name || message.pushName || canonicalChatId.split("@")[0],
+          isGroup: canonicalChatId.endsWith("@g.us"),
+          lastMessage: message.text || `[${message.type}]`,
+          lastMessageTimestamp: BigInt(message.timestamp),
+        },
+        update: {},
+      });
+
+      const isCiphertextStub = message.text === CIPHERTEXT_PLACEHOLDER;
 
       await prisma.message.upsert({
         where: { id: message.id },
         create: {
           id: message.id,
-          chatId: message.chatId,
+          chatId: canonicalChatId,
           senderId: message.senderId,
           timestamp: BigInt(message.timestamp),
           type: message.type,
@@ -672,11 +1090,18 @@ class Store {
           isStarred: Boolean(message.isStarred),
         },
         update:
-          message.chatId === "status@broadcast"
+          canonicalChatId === "status@broadcast"
             ? { status: message.status || "pending" }
             : {
+                chatId: canonicalChatId,
                 status: message.status || "pending",
-                text: message.text || null,
+                ...(isCiphertextStub
+                  ? {}
+                  : {
+                      type: message.type,
+                      text: message.text || null,
+                      ...(message.media ? { media: message.media as object } : {}),
+                    }),
                 isStarred: message.isStarred !== undefined ? Boolean(message.isStarred) : undefined,
               },
       });
@@ -692,11 +1117,12 @@ class Store {
   }
 
   async getMessages(
-    chatId: string,
+    rawChatId: string,
     limit = 50,
     before?: number,
     around?: number
   ): Promise<Message[]> {
+    const chatId = this.resolveCanonicalChatId(rawChatId);
     try {
       let dbMessages;
 
@@ -875,7 +1301,8 @@ class Store {
   /**
    * Gets the oldest message in a chat (used for backward pagination / fetchMessageHistory).
    */
-  async getOldestMessage(chatId: string): Promise<Message | undefined> {
+  async getOldestMessage(rawChatId: string): Promise<Message | undefined> {
+    const chatId = this.resolveCanonicalChatId(rawChatId);
     try {
       const m = await prisma.message.findFirst({
         where: {
@@ -924,7 +1351,8 @@ class Store {
   /**
    * Deletes a message and its media from database.
    */
-  async deleteMessage(chatId: string, messageId: string): Promise<void> {
+  async deleteMessage(rawChatId: string, messageId: string): Promise<void> {
+    const chatId = this.resolveCanonicalChatId(rawChatId);
     try {
       await prisma.media.deleteMany({ where: { id: messageId } });
       await prisma.message.deleteMany({ where: { id: messageId } });

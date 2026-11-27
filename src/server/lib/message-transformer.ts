@@ -251,27 +251,106 @@ export function mapMessageStatus(status: number | null | undefined): MessageStat
 }
 
 /**
+ * Extracts LID <-> PN JID pairs from a WAMessageKey (Baileys v7 remoteJidAlt / participantAlt
+ * as well as legacy senderLid / senderPn fields).
+ */
+export function extractJidPairsFromKey(
+  key: WAMessageKey | null | undefined
+): Array<{ lid: string; pn: string }> {
+  if (!key) return [];
+  const pairs: Array<{ lid: string; pn: string }> = [];
+  const keyAny = key as Record<string, unknown>;
+
+  const pushIfPair = (a?: string | null, b?: string | null) => {
+    if (!a || !b) return;
+    const normA = normalizeJid(a);
+    const normB = normalizeJid(b);
+    if (normA.endsWith("@lid") && normB.endsWith("@s.whatsapp.net")) {
+      pairs.push({ lid: normA, pn: normB });
+    } else if (normA.endsWith("@s.whatsapp.net") && normB.endsWith("@lid")) {
+      pairs.push({ lid: normB, pn: normA });
+    }
+  };
+
+  pushIfPair(key.remoteJid, key.remoteJidAlt);
+  pushIfPair(key.participant, key.participantAlt);
+  pushIfPair(
+    typeof keyAny.senderLid === "string" ? keyAny.senderLid : undefined,
+    typeof keyAny.senderPn === "string" ? keyAny.senderPn : undefined
+  );
+  pushIfPair(
+    typeof keyAny.participantLid === "string" ? keyAny.participantLid : undefined,
+    typeof keyAny.participantPn === "string" ? keyAny.participantPn : undefined
+  );
+
+  return pairs;
+}
+
+/**
+ * Extracts LID <-> PN JID pairs from a raw WAMessage (including top-level participant fields).
+ */
+export function extractJidPairsFromMessage(
+  raw: WAMessage
+): Array<{ lid: string; pn: string }> {
+  const pairs = extractJidPairsFromKey(raw.key);
+  const rawAny = raw as unknown as Record<string, unknown>;
+
+  const pushIfPair = (a?: unknown, b?: unknown) => {
+    if (typeof a !== "string" || typeof b !== "string") return;
+    const normA = normalizeJid(a);
+    const normB = normalizeJid(b);
+    if (normA.endsWith("@lid") && normB.endsWith("@s.whatsapp.net")) {
+      pairs.push({ lid: normA, pn: normB });
+    } else if (normA.endsWith("@s.whatsapp.net") && normB.endsWith("@lid")) {
+      pairs.push({ lid: normB, pn: normA });
+    }
+  };
+
+  pushIfPair(raw.participant, raw.key?.participantAlt);
+  pushIfPair(rawAny.participantLid, rawAny.participantPn);
+
+  return pairs;
+}
+
+/**
  * Extracts participant JID from WAMessage, checking top-level participant, key participant,
- * and LID/PN variations. In group chats, never returns the group JID as participant.
+ * and LID/PN variations (including Baileys v7 participantAlt). In group chats, never returns
+ * the group JID as participant.
  */
 export function extractParticipant(raw: WAMessage): string | undefined {
   const key = raw.key;
-  const rawAny = raw as any;
-  const keyAny = (key || {}) as any;
+  const rawAny = raw as unknown as Record<string, unknown>;
+  const keyAny = (key || {}) as unknown as Record<string, unknown>;
 
-  const candidate =
-    raw.participant ||
-    key?.participant ||
-    rawAny.participantLid ||
-    rawAny.participantPn ||
-    keyAny.participantLid ||
-    keyAny.participantPn ||
-    rawAny.author;
+  // Prefer PN (@s.whatsapp.net) when participantAlt provides it alongside an @lid participant
+  const candidates = [
+    key?.participantAlt,
+    raw.participant,
+    key?.participant,
+    typeof rawAny.participantPn === "string" ? rawAny.participantPn : undefined,
+    typeof keyAny.participantPn === "string" ? keyAny.participantPn : undefined,
+    typeof rawAny.participantLid === "string" ? rawAny.participantLid : undefined,
+    typeof keyAny.participantLid === "string" ? keyAny.participantLid : undefined,
+    typeof rawAny.author === "string" ? rawAny.author : undefined,
+  ];
 
-  if (candidate) {
-    const normalized = normalizeJid(candidate);
-    if (normalized && !normalized.endsWith("@g.us")) {
-      return normalized;
+  // First pass: prefer a PN JID (@s.whatsapp.net) if present
+  for (const candidate of candidates) {
+    if (candidate) {
+      const normalized = normalizeJid(candidate);
+      if (normalized && normalized.endsWith("@s.whatsapp.net")) {
+        return normalized;
+      }
+    }
+  }
+
+  // Second pass: fall back to any valid non-group JID (e.g. @lid)
+  for (const candidate of candidates) {
+    if (candidate) {
+      const normalized = normalizeJid(candidate);
+      if (normalized && !normalized.endsWith("@g.us")) {
+        return normalized;
+      }
     }
   }
 
