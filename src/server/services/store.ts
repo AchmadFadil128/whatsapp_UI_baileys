@@ -114,6 +114,12 @@ class Store {
       if (merged > 0) {
         logger.info({ merged }, "Deduplicated mapped LID/PN chats during store init");
       }
+
+      // Repair any stale chat lastMessage previews so the sidebar always reflects the latest message
+      const repairedPreviews = await this.syncAllChatLastMessagesFromDb();
+      if (repairedPreviews > 0) {
+        logger.info({ repairedPreviews }, "Synchronized stale chat lastMessage previews during store init");
+      }
     } catch (err) {
       logger.error(err, "Error loading store from PostgreSQL");
     }
@@ -378,22 +384,31 @@ class Store {
 
       let movedMessages = 0;
       await prisma.$transaction(async (tx) => {
-        // Recompute accurate lastMessage from the latest valid message across both chats if preview is missing
-        if (!this.isValidPreview(merged.lastMessage)) {
-          const latestMsg = await tx.message.findFirst({
+        // Always recompute accurate lastMessage from the latest valid message across both chats
+        // (preferring non-ciphertext messages over "Waiting for this message..." placeholders)
+        const latestNonCiphertext = await tx.message.findFirst({
+          where: {
+            chatId: { in: [lid, pn] },
+            type: { notIn: ["unknown", "reaction"] },
+            NOT: { text: CIPHERTEXT_PLACEHOLDER },
+          },
+          orderBy: [{ timestamp: "desc" }, { createdAt: "desc" }],
+        });
+        const latestMsg =
+          latestNonCiphertext ||
+          (await tx.message.findFirst({
             where: {
               chatId: { in: [lid, pn] },
               type: { notIn: ["unknown", "reaction"] },
             },
-            orderBy: { timestamp: "desc" },
-          });
-          if (latestMsg) {
-            merged.lastMessage = latestMsg.text || `[${latestMsg.type}]`;
-            merged.lastMessageTimestamp = Math.max(
-              merged.lastMessageTimestamp,
-              Number(latestMsg.timestamp)
-            );
-          }
+            orderBy: [{ timestamp: "desc" }, { createdAt: "desc" }],
+          }));
+        if (latestMsg) {
+          merged.lastMessage = latestMsg.text || `[${latestMsg.type}]`;
+          merged.lastMessageTimestamp = Math.max(
+            merged.lastMessageTimestamp,
+            Number(latestMsg.timestamp)
+          );
         }
 
         // 1. Ensure canonical PN chat exists with merged metadata
@@ -960,13 +975,20 @@ class Store {
     if (chat) {
       const isNewer =
         !chat.lastMessageTimestamp || lastTimestamp >= chat.lastMessageTimestamp;
-      const shouldUpdatePreview =
-        isNewer && (!isCiphertextStub || !this.isValidPreview(chat.lastMessage));
+      const hasStaleOrPlaceholderPreview =
+        !this.isValidPreview(chat.lastMessage) ||
+        chat.lastMessage === CIPHERTEXT_PLACEHOLDER;
+      const shouldUpdatePreview = isCiphertextStub
+        ? isNewer && !this.isValidPreview(chat.lastMessage)
+        : isNewer || hasStaleOrPlaceholderPreview;
+
+      const nextTimestamp = Math.max(chat.lastMessageTimestamp || 0, lastTimestamp);
+
       if (shouldUpdatePreview) {
         chat.lastMessage = lastMessageText;
-        chat.lastMessageTimestamp = lastTimestamp;
+        chat.lastMessageTimestamp = nextTimestamp;
       } else if (isNewer) {
-        chat.lastMessageTimestamp = lastTimestamp;
+        chat.lastMessageTimestamp = nextTimestamp;
       }
       if (isNewIncoming && !message.fromMe) {
         chat.unreadCount = (chat.unreadCount || 0) + 1;
@@ -988,16 +1010,23 @@ class Store {
             ...(shouldUpdatePreview
               ? {
                   lastMessage: lastMessageText,
-                  lastMessageTimestamp: BigInt(lastTimestamp),
+                  lastMessageTimestamp: BigInt(nextTimestamp),
                 }
               : isNewer
-              ? { lastMessageTimestamp: BigInt(lastTimestamp) }
+              ? { lastMessageTimestamp: BigInt(nextTimestamp) }
               : {}),
             unreadCount,
           },
         });
       } catch (err) {
         logger.error({ err, chatId }, "Failed to update chat last message in database");
+      }
+
+      // If a real message arrived with timestamp < chat.lastMessageTimestamp (e.g. because
+      // WhatsApp's conversationTimestamp was bumped ahead by a reaction/stub/chats.update),
+      // reconcile the preview against the latest real message stored in PostgreSQL.
+      if (!shouldUpdatePreview && !isCiphertextStub) {
+        await this.syncChatLastMessageFromDb(chatId);
       }
     } else {
       unreadCount = isNewIncoming && !message.fromMe ? 1 : 0;
@@ -1036,6 +1065,104 @@ class Store {
       } catch (err) {
         logger.error({ err, chatId }, "Failed to update chat last message in database");
       }
+    }
+  }
+
+  /**
+   * Recomputes a single chat's lastMessage preview and timestamp from the latest
+   * valid message in PostgreSQL (preferring non-ciphertext messages).
+   */
+  async syncChatLastMessageFromDb(rawChatId: string): Promise<boolean> {
+    const chatId = this.resolveCanonicalChatId(rawChatId);
+    const updated = await this.syncAllChatLastMessagesFromDb([chatId]);
+    return updated > 0;
+  }
+
+  /**
+   * Batch-reconciles chat lastMessage previews against the actual latest valid message
+   * in PostgreSQL (preferring non-ciphertext messages over "Waiting for this message...").
+   * Repairs any chats whose conversationTimestamp was ahead of their latest message.
+   */
+  async syncAllChatLastMessagesFromDb(chatIds?: string[]): Promise<number> {
+    if (chatIds && chatIds.length === 0) return 0;
+
+    try {
+      const uniqueIds = chatIds
+        ? Array.from(new Set(chatIds.map((id) => this.resolveCanonicalChatId(id))))
+        : undefined;
+
+      const rows = uniqueIds
+        ? await prisma.$queryRaw<
+            Array<{ chatId: string; text: string | null; type: string; timestamp: bigint }>
+          >`
+            SELECT DISTINCT ON ("chatId") "chatId", text, type, timestamp
+            FROM messages
+            WHERE type NOT IN ('unknown', 'reaction')
+              AND "chatId" = ANY(${uniqueIds})
+            ORDER BY
+              "chatId",
+              CASE WHEN text = ${CIPHERTEXT_PLACEHOLDER} THEN 1 ELSE 0 END ASC,
+              timestamp DESC,
+              "createdAt" DESC
+          `
+        : await prisma.$queryRaw<
+            Array<{ chatId: string; text: string | null; type: string; timestamp: bigint }>
+          >`
+            SELECT DISTINCT ON ("chatId") "chatId", text, type, timestamp
+            FROM messages
+            WHERE type NOT IN ('unknown', 'reaction')
+            ORDER BY
+              "chatId",
+              CASE WHEN text = ${CIPHERTEXT_PLACEHOLDER} THEN 1 ELSE 0 END ASC,
+              timestamp DESC,
+              "createdAt" DESC
+          `;
+
+      let updatedCount = 0;
+      for (const row of rows) {
+        const canonicalId = this.resolveCanonicalChatId(row.chatId);
+        const chat = this.chats.get(canonicalId);
+        if (!chat) continue;
+
+        const latestPreview =
+          row.text && row.text.trim().length > 0 ? row.text : `[${row.type}]`;
+        if (!this.isValidPreview(latestPreview)) continue;
+
+        // Never overwrite a valid non-ciphertext preview with a ciphertext placeholder
+        if (
+          latestPreview === CIPHERTEXT_PLACEHOLDER &&
+          this.isValidPreview(chat.lastMessage) &&
+          chat.lastMessage !== CIPHERTEXT_PLACEHOLDER
+        ) {
+          continue;
+        }
+
+        const latestTs = Number(row.timestamp) || 0;
+        const mergedTs = Math.max(chat.lastMessageTimestamp || 0, latestTs);
+
+        if (chat.lastMessage !== latestPreview || mergedTs !== (chat.lastMessageTimestamp || 0)) {
+          chat.lastMessage = latestPreview;
+          chat.lastMessageTimestamp = mergedTs;
+          updatedCount++;
+
+          try {
+            await prisma.chat.update({
+              where: { id: canonicalId },
+              data: {
+                lastMessage: latestPreview,
+                lastMessageTimestamp: BigInt(mergedTs),
+              },
+            });
+          } catch (updateErr) {
+            logger.warn({ err: updateErr, chatId: canonicalId }, "Failed to persist synced lastMessage");
+          }
+        }
+      }
+
+      return updatedCount;
+    } catch (err) {
+      logger.warn({ err }, "Failed to synchronize chat lastMessage previews from database");
+      return 0;
     }
   }
 

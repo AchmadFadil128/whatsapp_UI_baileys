@@ -17,7 +17,6 @@ import QRScreen from "@/components/QRScreen";
 import ChatSidebar from "@/components/ChatSidebar";
 import ChatWindow from "@/components/ChatWindow";
 import StatusView from "@/components/StatusView";
-import NotificationToastContainer from "@/components/NotificationToast";
 import SecuritySettingsModal from "@/components/SecuritySettingsModal";
 import { EyeIcon, EyeOffIcon, SyncIcon } from "@/components/Icons";
 
@@ -302,8 +301,6 @@ export default function Home() {
     setSoundEnabled,
     permission: desktopPermission,
     requestDesktopPermission,
-    toasts,
-    dismissToast,
     playNotificationSound,
   } = useNotifications({
     activeChatId,
@@ -541,13 +538,6 @@ export default function Home() {
           <span>{syncToast}</span>
         </div>
       )}
-
-      {/* In-app Toast Notifications */}
-      <NotificationToastContainer
-        toasts={toasts}
-        onDismiss={dismissToast}
-        onSelectChat={handleSelectChat}
-      />
 
       {/* Connection status bar */}
       {connectionState === "reconnecting" && (

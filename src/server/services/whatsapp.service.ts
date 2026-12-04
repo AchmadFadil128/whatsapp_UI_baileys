@@ -10,6 +10,7 @@ import makeWASocket, {
   makeCacheableSignalKeyStore,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   downloadMediaMessage,
   Browsers,
   type WASocket,
@@ -215,7 +216,16 @@ class WhatsAppService extends EventEmitter {
       if (state.creds?.me) {
         store.setUserJid(state.creds.me.id, state.creds.me.lid);
       }
-      const { version } = await fetchLatestBaileysVersion();
+      const waWebResult = await fetchLatestWaWebVersion();
+      let version = waWebResult.version;
+      if (!waWebResult.isLatest) {
+        logger.warn(
+          { err: waWebResult.error, fallbackVersion: version },
+          "Failed to fetch latest WA Web version, falling back to Baileys version"
+        );
+        const baileysResult = await fetchLatestBaileysVersion();
+        version = baileysResult.version;
+      }
 
       logger.info({ version }, "Connecting to WhatsApp");
 
@@ -1915,6 +1925,7 @@ class WhatsAppService extends EventEmitter {
     }
 
     // 2. Process chats (register mappings & canonicalize IDs before upserting)
+    const affectedChatIds = new Set<string>();
     if (chats && chats.length > 0) {
       for (const raw of chats) {
         if (!raw.id) continue;
@@ -1931,6 +1942,7 @@ class WhatsAppService extends EventEmitter {
         await this.ensureLidMappingFromBaileys(rawChatId);
 
         const chatId = store.resolveCanonicalChatId(rawChatId);
+        affectedChatIds.add(chatId);
         const contactName = store.getContactName(chatId);
         const chatName =
           raw.name ||
@@ -1990,6 +2002,7 @@ class WhatsAppService extends EventEmitter {
 
         await store.addMessage(message);
         if (!isNewsletter) {
+          affectedChatIds.add(message.chatId);
           // For history sync, isNewIncoming is false (does not increment unreadCount)
           await store.updateChatLastMessage(message.chatId, message, false);
         }
@@ -1997,9 +2010,11 @@ class WhatsAppService extends EventEmitter {
       }
     }
 
-    // 4. Deduplicate any newly mapped LID/PN chats and synchronize chat names from contacts
+    // 4. Deduplicate any newly mapped LID/PN chats, synchronize chat names from contacts,
+    // and reconcile lastMessage previews against the actual latest stored messages
     await store.deduplicateMappedChats();
     await store.syncChatNamesFromContacts();
+    await store.syncAllChatLastMessagesFromDb(Array.from(affectedChatIds));
 
     logger.info(
       {

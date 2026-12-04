@@ -4,14 +4,27 @@ import { useEffect, useState, useCallback, useRef } from "react";
 import { getSocket } from "@/lib/socket";
 import { playNotificationSound } from "@/lib/notificationSound";
 import { replaceMentionsWithNames } from "@/lib/message-formatter";
-import type { Chat, MessageEvent } from "@/types";
+import type { Chat, Message, MessageEvent } from "@/types";
 
-export interface ToastNotification {
-  id: string;
-  chatId: string;
-  title: string;
-  body: string;
-  timestamp: number;
+export const WAITING_FOR_MESSAGE_TEXT =
+  "Waiting for this message. This may take a while.";
+
+export function shouldNotifyForMessage(message: Pick<Message, "fromMe" | "chatId" | "type" | "text">): boolean {
+  if (message.fromMe) return false;
+
+  const isStatus = message.chatId === "status@broadcast";
+  const isChannel = message.chatId.endsWith("@newsletter");
+  const isReaction = message.type === "reaction";
+  const isWaitingForMessage =
+    message.text === WAITING_FOR_MESSAGE_TEXT ||
+    Boolean(message.text?.startsWith("Waiting for this message"));
+  const isUnsupported =
+    message.type === "unknown" ||
+    !message.type ||
+    message.text === "Unsupported message" ||
+    Boolean(message.text?.startsWith("[Event:"));
+
+  return !(isStatus || isChannel || isReaction || isWaitingForMessage || isUnsupported);
 }
 
 interface UseNotificationsOptions {
@@ -28,7 +41,6 @@ export function useNotifications({
   const [soundEnabled, setSoundEnabledState] = useState(true);
   const [desktopEnabled, setDesktopEnabledState] = useState(true);
   const [permission, setPermission] = useState<NotificationPermission>("default");
-  const [toasts, setToasts] = useState<ToastNotification[]>([]);
 
   const activeChatIdRef = useRef(activeChatId);
   const chatsRef = useRef(chats);
@@ -100,10 +112,6 @@ export function useNotifications({
     }
   }, [setDesktopEnabled]);
 
-  const dismissToast = useCallback((id: string) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id));
-  }, []);
-
   // ─── Document Title Badge ─────────────────────────────────────
   useEffect(() => {
     if (typeof document === "undefined") return;
@@ -126,19 +134,9 @@ export function useNotifications({
 
     function handleMessageReceived(data: MessageEvent) {
       const message = data.message;
-      // Do not notify for user's own sent messages
-      if (message.fromMe) return;
-
-      // Do not notify for status broadcasts, channels, reactions, or unsupported messages/events
-      const isStatus = message.chatId === "status@broadcast";
-      const isChannel = message.chatId.endsWith("@newsletter");
-      const isReaction = message.type === "reaction";
-      const isUnsupported =
-        message.type === "unknown" ||
-        !message.type ||
-        message.text === "Unsupported message" ||
-        message.text?.startsWith("[Event:");
-      if (isStatus || isChannel || isReaction || isUnsupported) return;
+      // Do not notify for user's own messages, status broadcasts, channels, reactions,
+      // ciphertext "Waiting for this message" placeholders, or unsupported messages/events
+      if (!shouldNotifyForMessage(message)) return;
 
       const currentActiveId = activeChatIdRef.current;
       const isCurrentChat = currentActiveId === message.chatId;
@@ -213,22 +211,6 @@ export function useNotifications({
             console.debug("Failed to spawn native notification:", err);
           }
         }
-
-        // 3. Show in-app toast banner
-        const newToast: ToastNotification = {
-          id: message.id || String(Date.now()),
-          chatId: message.chatId,
-          title,
-          body: preview,
-          timestamp: message.timestamp || Math.floor(Date.now() / 1000),
-        };
-
-        setToasts((prev) => [newToast, ...prev.slice(0, 3)]);
-
-        // Auto-dismiss after 5 seconds
-        setTimeout(() => {
-          setToasts((prev) => prev.filter((t) => t.id !== newToast.id));
-        }, 5000);
       }
     }
 
@@ -246,8 +228,6 @@ export function useNotifications({
     setDesktopEnabled,
     permission,
     requestDesktopPermission,
-    toasts,
-    dismissToast,
     playNotificationSound,
   };
 }
