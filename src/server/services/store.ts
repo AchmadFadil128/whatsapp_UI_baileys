@@ -1204,18 +1204,117 @@ class Store {
   }
 
   /**
+   * Reads a JSON setting value from PostgreSQL.
+   */
+  async getSetting<T = unknown>(key: string): Promise<T | null> {
+    try {
+      const row = await prisma.setting.findUnique({ where: { key } });
+      return (row?.value as T | undefined) ?? null;
+    } catch (err) {
+      logger.warn({ err, key }, "Failed to read setting from database");
+      return null;
+    }
+  }
+
+  /**
+   * Persists a JSON setting value to PostgreSQL.
+   */
+  async setSetting(key: string, value: unknown): Promise<void> {
+    try {
+      await prisma.setting.upsert({
+        where: { key },
+        create: { key, value: value as object },
+        update: { value: value as object },
+      });
+    } catch (err) {
+      logger.warn({ err, key }, "Failed to persist setting to database");
+    }
+  }
+
+  /**
+   * Reconciles stale local pin/mute flags against a full WhatsApp App State snapshot.
+   * Any chat currently marked pinned/muted locally that is absent from the authoritative
+   * snapshot set is cleared in both memory and PostgreSQL.
+   */
+  async reconcileChatFlagsFromSnapshot(options: {
+    reconcilePins: boolean;
+    pinnedChatIds: Set<string>;
+    reconcileMutes: boolean;
+    mutedChatIds: Set<string>;
+  }): Promise<number> {
+    const { reconcilePins, pinnedChatIds, reconcileMutes, mutedChatIds } = options;
+    if (!reconcilePins && !reconcileMutes) return 0;
+
+    const canonicalPinned = new Set(
+      Array.from(pinnedChatIds, (id) => this.resolveCanonicalChatId(id))
+    );
+    const canonicalMuted = new Set(
+      Array.from(mutedChatIds, (id) => this.resolveCanonicalChatId(id))
+    );
+
+    let cleared = 0;
+    for (const [id, chat] of this.chats) {
+      const canonicalId = this.resolveCanonicalChatId(id);
+      if (reconcilePins && chat.isPinned && !canonicalPinned.has(canonicalId)) {
+        chat.isPinned = false;
+        cleared++;
+      }
+      if (reconcileMutes && chat.isMuted && !canonicalMuted.has(canonicalId)) {
+        chat.isMuted = false;
+        cleared++;
+      }
+    }
+
+    if (this.isInitialized) {
+      if (reconcilePins) {
+        try {
+          await prisma.chat.updateMany({
+            where: {
+              isPinned: true,
+              ...(canonicalPinned.size > 0
+                ? { id: { notIn: Array.from(canonicalPinned) } }
+                : {}),
+            },
+            data: { isPinned: false },
+          });
+        } catch (err) {
+          logger.error({ err }, "Failed to reconcile stale pinned chats in database");
+        }
+      }
+
+      if (reconcileMutes) {
+        try {
+          await prisma.chat.updateMany({
+            where: {
+              isMuted: true,
+              ...(canonicalMuted.size > 0
+                ? { id: { notIn: Array.from(canonicalMuted) } }
+                : {}),
+            },
+            data: { isMuted: false },
+          });
+        } catch (err) {
+          logger.error({ err }, "Failed to reconcile stale muted chats in database");
+        }
+      }
+    }
+
+    return cleared;
+  }
+
+  /**
    * Toggles the muted state for a chat.
    */
   async muteChat(rawChatId: string, isMuted: boolean): Promise<void> {
     const chatId = this.resolveCanonicalChatId(rawChatId);
-    const chat = this.chats.get(chatId);
+    const chat = this.chats.get(chatId) || this.chats.get(rawChatId);
     if (chat) {
       chat.isMuted = isMuted;
     }
 
     try {
       await prisma.chat.updateMany({
-        where: { id: chatId },
+        where: { id: { in: Array.from(new Set([chatId, rawChatId])) } },
         data: { isMuted },
       });
     } catch (err) {
@@ -1228,14 +1327,14 @@ class Store {
    */
   async pinChat(rawChatId: string, isPinned: boolean): Promise<void> {
     const chatId = this.resolveCanonicalChatId(rawChatId);
-    const chat = this.chats.get(chatId);
+    const chat = this.chats.get(chatId) || this.chats.get(rawChatId);
     if (chat) {
       chat.isPinned = isPinned;
     }
 
     try {
       await prisma.chat.updateMany({
-        where: { id: chatId },
+        where: { id: { in: Array.from(new Set([chatId, rawChatId])) } },
         data: { isPinned },
       });
     } catch (err) {

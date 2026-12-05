@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogClose, DialogFooter};
 use gpui_kit::component::input::Input;
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::message_scroller::MessageScroller;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -26,6 +27,8 @@ use crate::shell::{
 const IMAGE_BOX_W: f32 = 280.0;
 const IMAGE_BOX_H: f32 = 220.0;
 const STICKER_BOX_SIZE: f32 = 160.0;
+const MUTE_8_HOURS_MS: i64 = 8 * 60 * 60 * 1000;
+const MUTE_1_WEEK_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 fn wa_markdown_extensions() -> MarkdownExtensions {
     static EXT: OnceLock<MarkdownExtensions> = OnceLock::new();
@@ -196,7 +199,6 @@ fn render_chat_row(
     privacy_blur: bool,
     cx: &mut Context<AppShell>,
 ) -> AnyElement {
-    let chat_id = row.id.clone();
     let unread = row.unread_count;
     let display_name: SharedString = if privacy_blur {
         "••••••••••".into()
@@ -208,6 +210,14 @@ fn render_chat_row(
     } else {
         row.preview.clone()
     };
+
+    let shell_entity = cx.entity();
+    let click_chat_id = row.id.clone();
+    let menu_chat_id = row.id.clone();
+    let is_pinned = row.is_pinned;
+    let is_muted = row.is_muted;
+    let is_archived = row.is_archived;
+    let has_unread = row.unread_count > 0;
 
     div()
         .id(row.element_id.clone())
@@ -231,7 +241,7 @@ fn render_chat_row(
             })
         })
         .on_click(cx.listener(move |this, _, window, cx| {
-            this.select_chat(chat_id.clone(), window, cx);
+            this.select_chat(click_chat_id.clone(), window, cx);
         }))
         .flex()
         .flex_col()
@@ -261,7 +271,7 @@ fn render_chat_row(
                         .items_center()
                         .gap_1()
                         .when(row.is_pinned, |this| {
-                            this.child(Tag::secondary().xsmall().outline().child("Pin"))
+                            this.child(Tag::info().xsmall().outline().child("Pin"))
                         })
                         .when(row.is_muted, |this| {
                             this.child(Tag::secondary().xsmall().outline().child("Muted"))
@@ -292,14 +302,113 @@ fn render_chat_row(
                         .child(preview),
                 )
                 .when(unread > 0, |this| {
-                    this.child(
+                    this.child(if row.is_muted {
+                        Tag::secondary()
+                            .xsmall()
+                            .rounded_full()
+                            .child(row.unread_label.clone())
+                    } else {
                         Tag::primary()
                             .xsmall()
                             .rounded_full()
-                            .child(row.unread_label.clone()),
-                    )
+                            .child(row.unread_label.clone())
+                    })
                 }),
         )
+        .context_menu(move |menu, window, cx| {
+            let entity_pin = shell_entity.clone();
+            let id_pin = menu_chat_id.clone();
+            let entity_arch = shell_entity.clone();
+            let id_arch = menu_chat_id.clone();
+            let entity_read = shell_entity.clone();
+            let id_read = menu_chat_id.clone();
+
+            let menu = menu.item(
+                PopupMenuItem::new(if is_pinned { "Unpin chat" } else { "Pin chat" }).on_click(
+                    move |_, window, cx| {
+                        entity_pin.update(cx, |shell, cx| {
+                            shell.set_chat_pinned(id_pin.clone(), !is_pinned, window, cx);
+                        });
+                    },
+                ),
+            );
+
+            let menu = if is_muted {
+                let entity_unmute = shell_entity.clone();
+                let id_unmute = menu_chat_id.clone();
+                menu.item(PopupMenuItem::new("Unmute notifications").on_click(
+                    move |_, window, cx| {
+                        entity_unmute.update(cx, |shell, cx| {
+                            shell.set_chat_muted(id_unmute.clone(), false, None, window, cx);
+                        });
+                    },
+                ))
+            } else {
+                let entity_sub = shell_entity.clone();
+                let id_sub = menu_chat_id.clone();
+                menu.submenu("Mute notifications", window, cx, move |sub, _, _| {
+                    let e8 = entity_sub.clone();
+                    let id8 = id_sub.clone();
+                    let e1w = entity_sub.clone();
+                    let id1w = id_sub.clone();
+                    let e_all = entity_sub.clone();
+                    let id_all = id_sub.clone();
+                    sub.item(PopupMenuItem::new("8 hours").on_click(move |_, window, cx| {
+                        e8.update(cx, |shell, cx| {
+                            shell.set_chat_muted(
+                                id8.clone(),
+                                true,
+                                Some(MUTE_8_HOURS_MS),
+                                window,
+                                cx,
+                            );
+                        });
+                    }))
+                    .item(PopupMenuItem::new("1 week").on_click(move |_, window, cx| {
+                        e1w.update(cx, |shell, cx| {
+                            shell.set_chat_muted(
+                                id1w.clone(),
+                                true,
+                                Some(MUTE_1_WEEK_MS),
+                                window,
+                                cx,
+                            );
+                        });
+                    }))
+                    .item(PopupMenuItem::new("Always").on_click(move |_, window, cx| {
+                        e_all.update(cx, |shell, cx| {
+                            shell.set_chat_muted(id_all.clone(), true, Some(-1), window, cx);
+                        });
+                    }))
+                })
+            };
+
+            menu.separator()
+                .item(
+                    PopupMenuItem::new(if has_unread {
+                        "Mark as read"
+                    } else {
+                        "Mark as unread"
+                    })
+                    .on_click(move |_, window, cx| {
+                        entity_read.update(cx, |shell, cx| {
+                            shell.toggle_chat_read(id_read.clone(), window, cx);
+                        });
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new(if is_archived {
+                        "Unarchive chat"
+                    } else {
+                        "Archive chat"
+                    })
+                    .on_click(move |_, window, cx| {
+                        entity_arch.update(cx, |shell, cx| {
+                            shell.toggle_archive_chat(id_arch.clone(), window, cx);
+                        });
+                    }),
+                )
+        })
         .into_any_element()
 }
 
@@ -1152,24 +1261,86 @@ fn render_conversation(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEleme
                                     this.toggle_message_search(window, cx);
                                 })),
                         )
-                        .child(
-                            Button::new("pin-chat")
-                                .ghost()
+                        .child({
+                            let btn = Button::new("pin-chat")
                                 .xsmall()
                                 .label(if is_pinned { "Unpin" } else { "Pin" })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.toggle_pin_active_chat(window, cx);
-                                })),
-                        )
-                        .child(
+                                }));
+                            if is_pinned {
+                                btn.outline()
+                            } else {
+                                btn.ghost()
+                            }
+                        })
+                        .child(if is_muted {
+                            Button::new("mute-chat")
+                                .outline()
+                                .xsmall()
+                                .label("Unmute")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if let Some(chat) = this.active_chat().cloned() {
+                                        this.set_chat_muted(chat.id, false, None, window, cx);
+                                    }
+                                }))
+                                .into_any_element()
+                        } else {
+                            let active_id = chat.id.clone();
+                            let entity_for_mute = cx.entity();
                             Button::new("mute-chat")
                                 .ghost()
                                 .xsmall()
-                                .label(if is_muted { "Unmute" } else { "Mute" })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_mute_active_chat(window, cx);
-                                })),
-                        )
+                                .label("Mute")
+                                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                                    let e8 = entity_for_mute.clone();
+                                    let id8 = active_id.clone();
+                                    let e1w = entity_for_mute.clone();
+                                    let id1w = active_id.clone();
+                                    let e_all = entity_for_mute.clone();
+                                    let id_all = active_id.clone();
+                                    menu.item(PopupMenuItem::new("Mute 8 hours").on_click(
+                                        move |_, window, cx| {
+                                            e8.update(cx, |shell, cx| {
+                                                shell.set_chat_muted(
+                                                    id8.clone(),
+                                                    true,
+                                                    Some(MUTE_8_HOURS_MS),
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    ))
+                                    .item(PopupMenuItem::new("Mute 1 week").on_click(
+                                        move |_, window, cx| {
+                                            e1w.update(cx, |shell, cx| {
+                                                shell.set_chat_muted(
+                                                    id1w.clone(),
+                                                    true,
+                                                    Some(MUTE_1_WEEK_MS),
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    ))
+                                    .item(PopupMenuItem::new("Mute always").on_click(
+                                        move |_, window, cx| {
+                                            e_all.update(cx, |shell, cx| {
+                                                shell.set_chat_muted(
+                                                    id_all.clone(),
+                                                    true,
+                                                    Some(-1),
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    ))
+                                })
+                                .into_any_element()
+                        })
                         .child(
                             Button::new("archive-chat")
                                 .ghost()

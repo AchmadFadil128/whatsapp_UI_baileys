@@ -11,7 +11,10 @@ export async function POST(
   request: NextRequest,
   { params }: { params: Promise<{ chatId: string }> }
 ): Promise<NextResponse<ApiResponse>> {
-  const { chatId } = await params;
+  const { chatId: rawChatId } = await params;
+  const chatId = rawChatId?.includes("%")
+    ? decodeURIComponent(rawChatId)
+    : rawChatId;
 
   if (!chatId) {
     return NextResponse.json(

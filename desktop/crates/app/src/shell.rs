@@ -1778,46 +1778,108 @@ impl AppShell {
             return;
         };
         let next = !chat.is_pinned.unwrap_or(false);
-        if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat.id) {
-            c.is_pinned = Some(next);
+        self.set_chat_pinned(chat.id, next, window, cx);
+    }
+
+    pub fn set_chat_pinned(
+        &mut self,
+        chat_id: String,
+        is_pinned: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_pinned = self
+            .chats
+            .iter()
+            .find(|c| c.id == chat_id)
+            .and_then(|c| c.is_pinned);
+        if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat_id) {
+            c.is_pinned = Some(is_pinned);
         }
         self.sort_chats();
         self.rebuild_chat_cache();
         cx.notify();
 
         let client = self.client.clone();
-        let chat_id = chat.id;
-        let rx = run_on_tokio(async move { client.pin_chat(&chat_id, next).await });
+        let id_for_req = chat_id.clone();
+        let rx = run_on_tokio(async move { client.pin_chat(&id_for_req, is_pinned).await });
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Err(ApiError::Unauthorized)) = rx.await {
-                let _ = this.update_in(cx, |shell, window, cx| {
-                    shell.handle_unauthorized(window, cx);
-                });
-            }
+            let res = rx.await;
+            let _ = this.update_in(cx, |shell, window, cx| match res {
+                Ok(Ok(())) => {
+                    window.push_notification(
+                        if is_pinned {
+                            "Chat pinned"
+                        } else {
+                            "Chat unpinned"
+                        },
+                        cx,
+                    );
+                }
+                Ok(Err(ApiError::Unauthorized)) => shell.handle_unauthorized(window, cx),
+                Ok(Err(err)) => {
+                    if let Some(c) = shell.chats.iter_mut().find(|c| c.id == chat_id) {
+                        c.is_pinned = prev_pinned;
+                    }
+                    shell.sort_chats();
+                    shell.rebuild_chat_cache();
+                    cx.notify();
+                    window.push_notification(format!("Pin update failed: {err}"), cx);
+                }
+                Err(_) => {}
+            });
         })
         .detach();
     }
 
-    pub fn toggle_mute_active_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(chat) = self.active_chat().cloned() else {
-            return;
-        };
-        let next = !chat.is_muted.unwrap_or(false);
-        if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat.id) {
-            c.is_muted = Some(next);
+    pub fn set_chat_muted(
+        &mut self,
+        chat_id: String,
+        is_muted: bool,
+        duration_ms: Option<i64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_muted = self
+            .chats
+            .iter()
+            .find(|c| c.id == chat_id)
+            .and_then(|c| c.is_muted);
+        if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat_id) {
+            c.is_muted = Some(is_muted);
         }
         self.rebuild_chat_cache();
         cx.notify();
 
         let client = self.client.clone();
-        let chat_id = chat.id;
-        let rx = run_on_tokio(async move { client.mute_chat(&chat_id, next).await });
+        let id_for_req = chat_id.clone();
+        let rx = run_on_tokio(async move {
+            client.mute_chat(&id_for_req, is_muted, duration_ms).await
+        });
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Err(ApiError::Unauthorized)) = rx.await {
-                let _ = this.update_in(cx, |shell, window, cx| {
-                    shell.handle_unauthorized(window, cx);
-                });
-            }
+            let res = rx.await;
+            let _ = this.update_in(cx, |shell, window, cx| match res {
+                Ok(Ok(())) => {
+                    window.push_notification(
+                        if is_muted {
+                            "Chat muted"
+                        } else {
+                            "Chat unmuted"
+                        },
+                        cx,
+                    );
+                }
+                Ok(Err(ApiError::Unauthorized)) => shell.handle_unauthorized(window, cx),
+                Ok(Err(err)) => {
+                    if let Some(c) = shell.chats.iter_mut().find(|c| c.id == chat_id) {
+                        c.is_muted = prev_muted;
+                    }
+                    shell.rebuild_chat_cache();
+                    cx.notify();
+                    window.push_notification(format!("Mute update failed: {err}"), cx);
+                }
+                Err(_) => {}
+            });
         })
         .detach();
     }
@@ -1826,22 +1888,44 @@ impl AppShell {
         let Some(chat) = self.active_chat().cloned() else {
             return;
         };
+        self.toggle_archive_chat(chat.id, window, cx);
+    }
+
+    pub fn toggle_archive_chat(
+        &mut self,
+        chat_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chat) = self.chats.iter().find(|c| c.id == chat_id).cloned() else {
+            return;
+        };
+        let prev_archived = chat.is_archived;
         let next = !chat.is_archived.unwrap_or(false);
-        if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat.id) {
+        if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat_id) {
             c.is_archived = Some(next);
         }
         self.rebuild_chat_cache();
         cx.notify();
 
         let client = self.client.clone();
-        let chat_id = chat.id;
-        let rx = run_on_tokio(async move { client.archive_chat(&chat_id, next).await });
+        let id_for_req = chat_id.clone();
+        let rx = run_on_tokio(async move { client.archive_chat(&id_for_req, next).await });
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Err(ApiError::Unauthorized)) = rx.await {
-                let _ = this.update_in(cx, |shell, window, cx| {
-                    shell.handle_unauthorized(window, cx);
-                });
-            }
+            let res = rx.await;
+            let _ = this.update_in(cx, |shell, window, cx| match res {
+                Ok(Ok(())) => {}
+                Ok(Err(ApiError::Unauthorized)) => shell.handle_unauthorized(window, cx),
+                Ok(Err(err)) => {
+                    if let Some(c) = shell.chats.iter_mut().find(|c| c.id == chat_id) {
+                        c.is_archived = prev_archived;
+                    }
+                    shell.rebuild_chat_cache();
+                    cx.notify();
+                    window.push_notification(format!("Archive update failed: {err}"), cx);
+                }
+                Err(_) => {}
+            });
         })
         .detach();
     }
@@ -1850,21 +1934,44 @@ impl AppShell {
         let Some(chat) = self.active_chat().cloned() else {
             return;
         };
-        if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat.id) {
-            c.unread_count = c.unread_count.max(1);
+        self.toggle_chat_read(chat.id, window, cx);
+    }
+
+    pub fn toggle_chat_read(
+        &mut self,
+        chat_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chat) = self.chats.iter().find(|c| c.id == chat_id).cloned() else {
+            return;
+        };
+        let prev_unread = chat.unread_count;
+        let mark_read = chat.unread_count > 0;
+        if let Some(c) = self.chats.iter_mut().find(|c| c.id == chat_id) {
+            c.unread_count = if mark_read { 0 } else { c.unread_count.max(1) };
         }
         self.rebuild_chat_cache();
         cx.notify();
 
         let client = self.client.clone();
-        let chat_id = chat.id;
-        let rx = run_on_tokio(async move { client.set_chat_read(&chat_id, false).await });
+        let id_for_req = chat_id.clone();
+        let rx = run_on_tokio(async move { client.set_chat_read(&id_for_req, mark_read).await });
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Err(ApiError::Unauthorized)) = rx.await {
-                let _ = this.update_in(cx, |shell, window, cx| {
-                    shell.handle_unauthorized(window, cx);
-                });
-            }
+            let res = rx.await;
+            let _ = this.update_in(cx, |shell, window, cx| match res {
+                Ok(Ok(())) => {}
+                Ok(Err(ApiError::Unauthorized)) => shell.handle_unauthorized(window, cx),
+                Ok(Err(err)) => {
+                    if let Some(c) = shell.chats.iter_mut().find(|c| c.id == chat_id) {
+                        c.unread_count = prev_unread;
+                    }
+                    shell.rebuild_chat_cache();
+                    cx.notify();
+                    window.push_notification(format!("Read status update failed: {err}"), cx);
+                }
+                Err(_) => {}
+            });
         })
         .detach();
     }

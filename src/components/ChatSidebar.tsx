@@ -46,7 +46,7 @@ interface ChatSidebarProps {
   autoReadReceipts?: boolean;
   onToggleAutoRead?: () => void;
   onToggleArchive?: (chatId: string) => void;
-  onToggleMute?: (chatId: string) => void;
+  onToggleMute?: (chatId: string, durationMs?: number) => void;
   onTogglePin?: (chatId: string) => void;
   onToggleRead?: (chatId: string) => void;
   onDeleteChat?: (chatId: string) => void;
@@ -1030,18 +1030,52 @@ export default function ChatSidebar({
                         {chat.isArchived ? "Unarchive chat" : "Archive chat"}
                       </button>
                     )}
-                    {onToggleMute && (
-                      <button
-                        className="dropdown-item"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onToggleMute(chat.id);
-                          setContextMenuChatId(null);
-                        }}
-                      >
-                        {chat.isMuted ? "Unmute notifications" : "Mute notifications"}
-                      </button>
-                    )}
+                    {onToggleMute &&
+                      (chat.isMuted ? (
+                        <button
+                          className="dropdown-item"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onToggleMute(chat.id);
+                            setContextMenuChatId(null);
+                          }}
+                        >
+                          Unmute notifications
+                        </button>
+                      ) : (
+                        <>
+                          <button
+                            className="dropdown-item"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onToggleMute(chat.id, 8 * 60 * 60 * 1000);
+                              setContextMenuChatId(null);
+                            }}
+                          >
+                            Mute 8 hours
+                          </button>
+                          <button
+                            className="dropdown-item"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onToggleMute(chat.id, 7 * 24 * 60 * 60 * 1000);
+                              setContextMenuChatId(null);
+                            }}
+                          >
+                            Mute 1 week
+                          </button>
+                          <button
+                            className="dropdown-item"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onToggleMute(chat.id, -1);
+                              setContextMenuChatId(null);
+                            }}
+                          >
+                            Mute always
+                          </button>
+                        </>
+                      ))}
                     {onDeleteChat && (
                       <button
                         className="dropdown-item"

@@ -406,11 +406,20 @@ impl ApiClient {
         .await
     }
 
-    pub async fn mute_chat(&self, chat_id: &str, is_muted: bool) -> Result<(), ApiError> {
+    pub async fn mute_chat(
+        &self,
+        chat_id: &str,
+        is_muted: bool,
+        duration_ms: Option<i64>,
+    ) -> Result<(), ApiError> {
         let encoded_chat = urlencoding::encode(chat_id);
         let url = format!("{}/api/chats/{encoded_chat}/mute", self.base_url());
-        self.send_api_ack(self.http.post(url).json(&json!({ "isMuted": is_muted })))
-            .await
+        let payload = if let Some(dur) = duration_ms {
+            json!({ "isMuted": is_muted, "durationMs": dur })
+        } else {
+            json!({ "isMuted": is_muted })
+        };
+        self.send_api_ack(self.http.post(url).json(&payload)).await
     }
 
     pub async fn delete_chat(&self, chat_id: &str) -> Result<(), ApiError> {

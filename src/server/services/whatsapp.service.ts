@@ -30,6 +30,13 @@ import NodeCache from "@cacheable/node-cache";
 import { createLogger } from "@/server/lib/logger";
 import { store } from "@/server/services/store";
 import {
+  computeMuteEndTimestamp,
+  parseArchivedFlag,
+  parseMutedFlag,
+  parsePinnedFlag,
+  toNumericTimestamp,
+} from "@/server/lib/chat-state";
+import {
   transformMessage,
   normalizeJid,
   mapMessageStatus,
@@ -103,6 +110,8 @@ class WhatsAppService extends EventEmitter {
   private rawMessages = new Map<string, WAMessage>();
 
   private currentPairingCode: string | null = null;
+  private snapshotTrack: { pinnedIds: Set<string>; mutedIds: Set<string> } | null = null;
+  private resyncInFlight: Promise<{ pinnedSynced: boolean; mutedSynced: boolean }> | null = null;
 
   // Persistent caches across reconnects to prevent Bad MAC, retry loops, and Signal session desync
   private msgRetryCounterCache = new NodeCacheAdapter({
@@ -861,23 +870,37 @@ class WhatsAppService extends EventEmitter {
 
   /**
    * Mutes or unmutes a chat using Baileys chatModify.
-   * Pass duration in milliseconds (e.g. 28800000 for 8 hours) or null to unmute.
+   * Accepts a relative duration in milliseconds (e.g. 28800000 for 8 hours),
+   * an absolute epoch timestamp in milliseconds, -1 for permanent mute, or null to unmute.
    */
-  async muteChat(chatId: string, durationMs: number | null): Promise<void> {
+  async muteChat(
+    chatId: string,
+    durationMs: number | null,
+    isMutedOverride?: boolean
+  ): Promise<void> {
     if (!this.socket || !this.isConnected()) {
       throw new Error("WhatsApp is not connected");
     }
 
+    const canonicalId = store.resolveCanonicalChatId(normalizeJid(chatId));
+    const targetJid = canonicalId.includes("@")
+      ? canonicalId
+      : `${canonicalId}@s.whatsapp.net`;
+    const isMuted = isMutedOverride ?? durationMs !== null;
+    const muteEndTimestamp = computeMuteEndTimestamp(isMuted, durationMs);
+
     try {
-      const targetJid = chatId.includes("@") ? chatId : `${chatId}@s.whatsapp.net`;
-      await this.socket.chatModify({ mute: durationMs }, targetJid);
-      await store.muteChat(chatId, durationMs !== null);
-      const chat = store.getChat(chatId);
+      await this.socket.chatModify({ mute: muteEndTimestamp }, targetJid);
+      await store.muteChat(canonicalId, muteEndTimestamp !== null);
+      const chat = store.getChat(canonicalId) || store.getChat(chatId);
       if (chat) {
         this.emit("chat:updated", { chat });
       }
     } catch (error) {
-      logger.error({ error, chatId, durationMs }, "Failed to mute chat via Baileys");
+      logger.error(
+        { error, chatId: canonicalId, muteEndTimestamp },
+        "Failed to mute chat via Baileys"
+      );
       throw error;
     }
   }
@@ -890,16 +913,20 @@ class WhatsAppService extends EventEmitter {
       throw new Error("WhatsApp is not connected");
     }
 
+    const canonicalId = store.resolveCanonicalChatId(normalizeJid(chatId));
+    const targetJid = canonicalId.includes("@")
+      ? canonicalId
+      : `${canonicalId}@s.whatsapp.net`;
+
     try {
-      const targetJid = chatId.includes("@") ? chatId : `${chatId}@s.whatsapp.net`;
       await this.socket.chatModify({ pin }, targetJid);
-      await store.pinChat(chatId, pin);
-      const chat = store.getChat(chatId);
+      await store.pinChat(canonicalId, pin);
+      const chat = store.getChat(canonicalId) || store.getChat(chatId);
       if (chat) {
         this.emit("chat:updated", { chat });
       }
     } catch (error) {
-      logger.error({ error, chatId, pin }, "Failed to pin chat via Baileys");
+      logger.error({ error, chatId: canonicalId, pin }, "Failed to pin chat via Baileys");
       throw error;
     }
   }
@@ -1240,6 +1267,7 @@ class WhatsAppService extends EventEmitter {
       this.seedBaileysLidMappings()
         .then(() => store.deduplicateMappedChats())
         .then(() => store.syncChatNamesFromContacts())
+        .then(() => this.resyncChatStates(false))
         .then(() => this.syncContactLids())
         .catch((err) => {
           logger.error(err, "Failed post-connect LID and contact synchronization");
@@ -1367,6 +1395,143 @@ class WhatsAppService extends EventEmitter {
   }
 
   /**
+   * Synchronizes WhatsApp App State collections (`regular_low` for pins,
+   * `regular_high` for mutes/archives) so phone-side pin and mute state
+   * stays consistent across reconnects and explicit syncs.
+   */
+  async resyncChatStates(forceSnapshot = false): Promise<{
+    pinnedSynced: boolean;
+    mutedSynced: boolean;
+  }> {
+    if (this.resyncInFlight) {
+      return this.resyncInFlight;
+    }
+
+    const run = async (): Promise<{ pinnedSynced: boolean; mutedSynced: boolean }> => {
+      if (!this.socket || !this.isConnected()) {
+        return { pinnedSynced: false, mutedSynced: false };
+      }
+
+      const sock = this.socket;
+      const syncedFlag = await store.getSetting<{ syncedAt?: number }>(
+        "app_state_chat_flags_synced_v1"
+      );
+      const shouldForceSnapshot = forceSnapshot || !syncedFlag?.syncedAt;
+
+      if (!shouldForceSnapshot) {
+        try {
+          await sock.resyncAppState(["regular_high", "regular_low"], false);
+          return { pinnedSynced: true, mutedSynced: true };
+        } catch (err) {
+          logger.warn({ err }, "Incremental app state chat sync failed");
+          return { pinnedSynced: false, mutedSynced: false };
+        }
+      }
+
+      const collections = ["regular_low", "regular_high"] as const;
+      const prevVersions = await sock.authState.keys
+        .get("app-state-sync-version", [...collections])
+        .catch(() => ({} as Record<string, unknown>));
+
+      const tracker = {
+        pinnedIds: new Set<string>(),
+        mutedIds: new Set<string>(),
+      };
+      this.snapshotTrack = tracker;
+
+      let pinnedSynced = false;
+      let mutedSynced = false;
+
+      try {
+        for (const col of collections) {
+          if (!this.socket || !this.isConnected()) break;
+          try {
+            await sock.authState.keys.set({
+              "app-state-sync-version": { [col]: null },
+            });
+            await sock.resyncAppState([col], false);
+            await new Promise((resolve) => setTimeout(resolve, 250));
+
+            const after = await sock.authState.keys.get(
+              "app-state-sync-version",
+              [col]
+            );
+            const versionNum = after[col]?.version ?? 0;
+            if (versionNum > 0) {
+              if (col === "regular_low") pinnedSynced = true;
+              if (col === "regular_high") mutedSynced = true;
+            } else if (prevVersions[col]) {
+              await sock.authState.keys.set({
+                "app-state-sync-version": {
+                  [col]: prevVersions[col] as never,
+                },
+              });
+            }
+          } catch (colErr) {
+            logger.warn(
+              { colErr, collection: col },
+              "App state snapshot sync failed for collection"
+            );
+            if (prevVersions[col]) {
+              await sock.authState.keys
+                .set({
+                  "app-state-sync-version": {
+                    [col]: prevVersions[col] as never,
+                  },
+                })
+                .catch(() => {});
+            }
+          }
+        }
+      } finally {
+        this.snapshotTrack = null;
+      }
+
+      if (pinnedSynced || mutedSynced) {
+        const cleared = await store.reconcileChatFlagsFromSnapshot({
+          reconcilePins: pinnedSynced,
+          pinnedChatIds: tracker.pinnedIds,
+          reconcileMutes: mutedSynced,
+          mutedChatIds: tracker.mutedIds,
+        });
+        logger.info(
+          {
+            pinnedSynced,
+            mutedSynced,
+            pinnedCount: tracker.pinnedIds.size,
+            mutedCount: tracker.mutedIds.size,
+            cleared,
+          },
+          "Completed full app state snapshot sync for pins and mutes"
+        );
+      }
+
+      if (pinnedSynced && mutedSynced) {
+        await store.setSetting("app_state_chat_flags_synced_v1", {
+          syncedAt: Date.now(),
+        });
+      }
+
+      if (pinnedSynced || mutedSynced) {
+        this.emit("history:synced", {
+          count: tracker.pinnedIds.size + tracker.mutedIds.size,
+          syncType: "app_state",
+        });
+      }
+
+      return { pinnedSynced, mutedSynced };
+    };
+
+    const promise = run().finally(() => {
+      if (this.resyncInFlight === promise) {
+        this.resyncInFlight = null;
+      }
+    });
+    this.resyncInFlight = promise;
+    return promise;
+  }
+
+  /**
    * Automatically resolves and synchronizes LIDs/PNs for saved address book contacts
    * and unmapped @lid chats using Baileys v7's native signalRepository.lidMapping.
    */
@@ -1456,6 +1621,9 @@ class WhatsAppService extends EventEmitter {
 
     const mergedChats = await store.deduplicateMappedChats();
     const syncedChats = await store.syncChatNamesFromContacts();
+    await this.resyncChatStates(true).catch((err) => {
+      logger.warn({ err }, "Failed to resync app state chat pins/mutes during contact sync");
+    });
 
     logger.info(
       { newlyMapped, mergedChats, syncedChats },
@@ -1703,12 +1871,12 @@ class WhatsAppService extends EventEmitter {
         id: chatId,
         name: chatName,
         lastMessage: "",
-        lastMessageTimestamp: Number(raw.conversationTimestamp) || 0,
+        lastMessageTimestamp: toNumericTimestamp(raw.conversationTimestamp) || 0,
         unreadCount: raw.unreadCount || 0,
         isGroup: chatId.endsWith("@g.us"),
-        isArchived: Boolean(raw.archived),
-        isPinned: Boolean(raw.pinned),
-        isMuted: Boolean(rawAny.mute || rawAny.muteEndTime),
+        isArchived: parseArchivedFlag(raw.archived),
+        isPinned: parsePinnedFlag(raw.pinned),
+        isMuted: parseMutedFlag(rawAny),
       };
       await store.upsertChat(chat);
       const savedChat = store.getChat(chatId) || chat;
@@ -1745,6 +1913,19 @@ class WhatsAppService extends EventEmitter {
       await this.ensureLidMappingFromBaileys(rawChatId);
 
       const chatId = store.resolveCanonicalChatId(rawChatId);
+      const parsedArchived = parseArchivedFlag(update.archived);
+      const parsedPinned = parsePinnedFlag(update.pinned);
+      const parsedMuted = parseMutedFlag(rawAny);
+
+      if (this.snapshotTrack) {
+        if (parsedPinned === true) {
+          this.snapshotTrack.pinnedIds.add(chatId);
+        }
+        if (parsedMuted === true) {
+          this.snapshotTrack.mutedIds.add(chatId);
+        }
+      }
+
       const existing = store.getChat(chatId);
       if (existing) {
         if (update.name) existing.name = update.name;
@@ -1752,24 +1933,46 @@ class WhatsAppService extends EventEmitter {
         if (update.unreadCount !== undefined && update.unreadCount !== null) {
           existing.unreadCount = update.unreadCount;
         }
-        if (update.conversationTimestamp) {
+        const convTs = toNumericTimestamp(update.conversationTimestamp);
+        if (convTs && convTs > 0) {
           existing.lastMessageTimestamp = Math.max(
             existing.lastMessageTimestamp || 0,
-            Number(update.conversationTimestamp)
+            convTs
           );
         }
-        if (update.archived !== undefined) {
-          existing.isArchived = Boolean(update.archived);
+        if (parsedArchived !== undefined) {
+          existing.isArchived = parsedArchived;
         }
-        if (update.pinned !== undefined) {
-          existing.isPinned = Boolean(update.pinned);
+        if (parsedPinned !== undefined) {
+          existing.isPinned = parsedPinned;
         }
-        const muteVal = rawAny.mute ?? rawAny.muteEndTime;
-        if (muteVal !== undefined) {
-          existing.isMuted = Boolean(muteVal);
+        if (parsedMuted !== undefined) {
+          existing.isMuted = parsedMuted;
         }
         await store.upsertChat(existing);
         this.emit("chat:updated", { chat: store.getChat(chatId) || existing });
+      } else if (
+        parsedPinned !== undefined ||
+        parsedMuted !== undefined ||
+        parsedArchived !== undefined
+      ) {
+        const chatName =
+          update.name ||
+          (typeof rawAny.displayName === "string" ? rawAny.displayName : undefined) ||
+          store.resolveChatName(chatId);
+        const createdChat: Chat = {
+          id: chatId,
+          name: chatName,
+          lastMessage: "",
+          lastMessageTimestamp: toNumericTimestamp(update.conversationTimestamp) || 0,
+          unreadCount: update.unreadCount ?? 0,
+          isGroup: chatId.endsWith("@g.us"),
+          isArchived: parsedArchived,
+          isPinned: parsedPinned,
+          isMuted: parsedMuted,
+        };
+        await store.upsertChat(createdChat);
+        this.emit("chat:updated", { chat: store.getChat(chatId) || createdChat });
       }
     }
   }
@@ -1954,12 +2157,12 @@ class WhatsAppService extends EventEmitter {
           id: chatId,
           name: chatName,
           lastMessage: "",
-          lastMessageTimestamp: Number(raw.conversationTimestamp) || 0,
+          lastMessageTimestamp: toNumericTimestamp(raw.conversationTimestamp) || 0,
           unreadCount: raw.unreadCount || 0,
           isGroup: chatId.endsWith("@g.us"),
-          isArchived: Boolean(raw.archived),
-          isPinned: Boolean(raw.pinned),
-          isMuted: Boolean(rawAny.mute || rawAny.muteEndTime),
+          isArchived: parseArchivedFlag(raw.archived),
+          isPinned: parsePinnedFlag(raw.pinned),
+          isMuted: parseMutedFlag(rawAny),
         });
         // Opportunistically queue low-res avatar fetch in background
         this.getProfilePictureUrl(chatId).catch(() => {});

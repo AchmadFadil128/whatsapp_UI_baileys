@@ -105,7 +105,11 @@ export function useChats() {
         )
       );
       try {
-        await api.markChatRead(chatId, markAsRead);
+        const res = await api.markChatRead(chatId, markAsRead);
+        if (!res.success) {
+          console.error("Failed to toggle read state:", res.error);
+          fetchChats();
+        }
       } catch (err) {
         console.error("Failed to toggle read state:", err);
         fetchChats();
@@ -129,7 +133,11 @@ export function useChats() {
         });
       });
       try {
-        await api.pinChat(chatId, newPinned);
+        const res = await api.pinChat(chatId, newPinned);
+        if (!res.success) {
+          console.error("Failed to pin chat:", res.error);
+          fetchChats();
+        }
       } catch (err) {
         console.error("Failed to pin chat:", err);
         fetchChats();
@@ -138,41 +146,63 @@ export function useChats() {
     [chats, fetchChats]
   );
 
-  const toggleArchive = useCallback(async (chatId: string) => {
-    setChats((prev) =>
-      prev.map((c) =>
-        c.id === chatId ? { ...c, isArchived: !c.isArchived } : c
-      )
-    );
-    try {
+  const toggleArchive = useCallback(
+    async (chatId: string) => {
       const chat = chats.find((c) => c.id === chatId);
-      await api.archiveChat(chatId, !chat?.isArchived);
-    } catch (err) {
-      console.error("Failed to archive chat:", err);
-      fetchChats();
-    }
-  }, [chats, fetchChats]);
+      const nextArchived = !chat?.isArchived;
+      setChats((prev) =>
+        prev.map((c) =>
+          c.id === chatId ? { ...c, isArchived: nextArchived } : c
+        )
+      );
+      try {
+        const res = await api.archiveChat(chatId, nextArchived);
+        if (!res.success) {
+          console.error("Failed to archive chat:", res.error);
+          fetchChats();
+        }
+      } catch (err) {
+        console.error("Failed to archive chat:", err);
+        fetchChats();
+      }
+    },
+    [chats, fetchChats]
+  );
 
-  const toggleMute = useCallback(async (chatId: string) => {
-    setChats((prev) =>
-      prev.map((c) =>
-        c.id === chatId ? { ...c, isMuted: !c.isMuted } : c
-      )
-    );
-    try {
+  const toggleMute = useCallback(
+    async (chatId: string, durationMs?: number) => {
       const chat = chats.find((c) => c.id === chatId);
-      await api.muteChat(chatId, !chat?.isMuted);
-    } catch (err) {
-      console.error("Failed to mute chat:", err);
-      fetchChats();
-    }
-  }, [chats, fetchChats]);
+      const nextMuted = !chat?.isMuted;
+      setChats((prev) =>
+        prev.map((c) => (c.id === chatId ? { ...c, isMuted: nextMuted } : c))
+      );
+      try {
+        const res = await api.muteChat(
+          chatId,
+          nextMuted,
+          nextMuted ? (durationMs ?? -1) : undefined
+        );
+        if (!res.success) {
+          console.error("Failed to mute chat:", res.error);
+          fetchChats();
+        }
+      } catch (err) {
+        console.error("Failed to mute chat:", err);
+        fetchChats();
+      }
+    },
+    [chats, fetchChats]
+  );
 
   const deleteChat = useCallback(
     async (chatId: string) => {
       setChats((prev) => prev.filter((c) => c.id !== chatId));
       try {
-        await api.deleteChat(chatId);
+        const res = await api.deleteChat(chatId);
+        if (!res.success) {
+          console.error("Failed to delete chat:", res.error);
+          fetchChats();
+        }
       } catch (err) {
         console.error("Failed to delete chat:", err);
         fetchChats();
