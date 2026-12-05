@@ -1,4 +1,5 @@
 mod media;
+mod notify;
 mod runtime;
 mod shell;
 mod views;
@@ -19,6 +20,7 @@ fn main() {
         )
         .init();
 
+    notify::register_windows_app_id();
     let initial_config = AppConfig::load_or_default();
 
     gpui_kit::application()

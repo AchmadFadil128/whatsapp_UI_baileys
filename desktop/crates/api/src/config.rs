@@ -15,6 +15,10 @@ pub fn normalize_server_url(raw: &str) -> String {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
     pub server_url: String,
@@ -23,6 +27,8 @@ pub struct AppConfig {
     pub privacy_blur: bool,
     #[serde(default)]
     pub presence_available: bool,
+    #[serde(default = "default_true")]
+    pub notifications_enabled: bool,
 }
 
 impl Default for AppConfig {
@@ -32,6 +38,7 @@ impl Default for AppConfig {
             dark_mode: true,
             privacy_blur: false,
             presence_available: false,
+            notifications_enabled: true,
         }
     }
 }
@@ -144,5 +151,6 @@ mod tests {
         assert!(!parsed.dark_mode);
         assert!(!parsed.privacy_blur);
         assert!(!parsed.presence_available);
+        assert!(parsed.notifications_enabled);
     }
 }

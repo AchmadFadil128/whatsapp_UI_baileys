@@ -23,6 +23,7 @@ use crate::media::{
     MediaEntry, find_existing_cached_media, format_file_size, open_path_in_windows,
     save_media_to_cache,
 };
+use crate::notify;
 use crate::runtime::{run_on_tokio, tokio_runtime};
 use crate::views;
 
@@ -167,16 +168,27 @@ pub fn format_timestamp(ts: i64) -> String {
     local.format("%H:%M").to_string()
 }
 
+fn collapse_whitespace(input: &str) -> String {
+    input.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn build_chat_row(chat: &Chat) -> ChatRowItem {
-    let display_name = if chat.name.trim().is_empty() {
+    let raw_name = if chat.name.trim().is_empty() {
+        chat.id.as_str()
+    } else {
+        chat.name.as_str()
+    };
+    let display_name = collapse_whitespace(raw_name);
+    let display_name = if display_name.is_empty() {
         chat.id.clone()
     } else {
-        chat.name.clone()
+        display_name
     };
-    let preview = if chat.last_message.trim().is_empty() {
+    let raw_preview = collapse_whitespace(&chat.last_message);
+    let preview = if raw_preview.is_empty() {
         "No messages yet".to_string()
     } else {
-        chat.last_message.clone()
+        raw_preview
     };
     let time_label = format_timestamp(chat.last_message_timestamp);
     let unread_label = if chat.unread_count > 99 {
@@ -524,6 +536,18 @@ impl AppShell {
         cx.notify();
     }
 
+    pub fn toggle_notifications(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.config.notifications_enabled = !self.config.notifications_enabled;
+        let _ = self.config.save();
+        let msg = if self.config.notifications_enabled {
+            "Desktop notifications enabled"
+        } else {
+            "Desktop notifications muted"
+        };
+        window.push_notification(msg, cx);
+        cx.notify();
+    }
+
     pub fn toggle_presence(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next = !self.config.presence_available;
         self.config.presence_available = next;
@@ -680,6 +704,58 @@ impl AppShell {
                 changed = true;
             }
             RealtimeEvent::MessageReceived(msg) => {
+                let should_notify = !msg.from_me
+                    && self.config.notifications_enabled
+                    && !self
+                        .chats
+                        .iter()
+                        .any(|c| c.id == msg.chat_id && c.is_muted.unwrap_or(false))
+                    && (!window.is_window_active()
+                        || self.selected_chat_id.as_deref() != Some(msg.chat_id.as_str()));
+
+                if should_notify {
+                    if self.config.privacy_blur {
+                        notify::show_message_toast("WhatsApp Homelab", "New message received");
+                    } else {
+                        let chat_title = self
+                            .chats
+                            .iter()
+                            .find(|c| c.id == msg.chat_id)
+                            .map(|c| c.name.trim())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .or_else(|| msg.chat_name.clone())
+                            .or_else(|| msg.sender_name.clone())
+                            .or_else(|| msg.push_name.clone())
+                            .unwrap_or_else(|| "WhatsApp".to_string());
+
+                        let raw_body = msg
+                            .text
+                            .as_deref()
+                            .or_else(|| msg.media.as_ref().and_then(|m| m.caption.as_deref()))
+                            .or_else(|| msg.r#type.media_badge())
+                            .unwrap_or("New message");
+                        let mut clean_body = collapse_whitespace(raw_body);
+                        if clean_body.chars().count() > 140 {
+                            clean_body = clean_body.chars().take(137).collect::<String>() + "…";
+                        }
+                        if msg.sender_name.as_deref().is_some()
+                            && self
+                                .chats
+                                .iter()
+                                .any(|c| c.id == msg.chat_id && c.is_group)
+                            && let Some(sender) = msg
+                                .sender_name
+                                .as_deref()
+                                .or(msg.push_name.as_deref())
+                                .filter(|s| !s.trim().is_empty())
+                        {
+                            clean_body = format!("{sender}: {clean_body}");
+                        }
+                        notify::show_message_toast(&chat_title, &clean_body);
+                    }
+                }
+
                 if self.selected_chat_id.as_deref() == Some(msg.chat_id.as_str()) {
                     if let Some(existing) = self.messages.iter_mut().find(|m| m.id == msg.id) {
                         *existing = msg.clone();
@@ -1263,12 +1339,12 @@ impl AppShell {
                                         cx,
                                     );
                                 }
-                                shell.media_cache.insert(message_id, MediaEntry::Ready(path));
+                                shell.media_cache.insert(message_id.clone(), MediaEntry::Ready(path));
                             }
                             Err(err) => {
                                 shell
                                     .media_cache
-                                    .insert(message_id, MediaEntry::Failed(err.to_string()));
+                                    .insert(message_id.clone(), MediaEntry::Failed(err.to_string()));
                             }
                         }
                     }
@@ -1279,13 +1355,18 @@ impl AppShell {
                         }
                         shell
                             .media_cache
-                            .insert(message_id, MediaEntry::Failed(err.to_string()));
+                            .insert(message_id.clone(), MediaEntry::Failed(err.to_string()));
                     }
                     Err(_) => {
                         shell
                             .media_cache
-                            .insert(message_id, MediaEntry::Failed("Cancelled".to_string()));
+                            .insert(message_id.clone(), MediaEntry::Failed("Cancelled".to_string()));
                     }
+                }
+                if let Some(ix) = shell.messages.iter().position(|m| m.id == message_id) {
+                    shell.message_scroller.update(cx, |s, cx| {
+                        s.remeasure_items(ix..ix + 1, cx);
+                    });
                 }
                 cx.notify();
             });
@@ -1463,18 +1544,27 @@ impl AppShell {
             return;
         };
 
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Select an image, video, audio, or document".into()),
+        let rx = run_on_tokio(async move {
+            tokio::task::spawn_blocking(|| {
+                rfd::FileDialog::new()
+                    .set_title("Select a file to send")
+                    .add_filter("All Files", &["*"])
+                    .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
+                    .add_filter("Videos", &["mp4", "mov", "webm", "mkv"])
+                    .add_filter("Audio", &["ogg", "mp3", "wav", "m4a", "opus"])
+                    .add_filter(
+                        "Documents",
+                        &["pdf", "doc", "docx", "xls", "xlsx", "txt", "zip"],
+                    )
+                    .pick_file()
+            })
+            .await
+            .ok()
+            .flatten()
         });
 
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = rx.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
+            let Ok(Some(path)) = rx.await else {
                 return;
             };
 

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogClose, DialogFooter};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::message_scroller::MessageScroller;
@@ -20,6 +20,32 @@ use crate::media::{MediaEntry, open_path_in_windows};
 use crate::shell::{
     AppShell, CHAT_ROW_HEIGHT_PX, ChatFilterTab, ChatRowItem, MessageRowItem, format_timestamp,
 };
+
+const IMAGE_BOX_W: f32 = 280.0;
+const IMAGE_BOX_H: f32 = 220.0;
+const STICKER_BOX_SIZE: f32 = 160.0;
+
+fn bubble_action_variant(from_me: bool, is_danger: bool, cx: &App) -> ButtonCustomVariant {
+    if is_danger {
+        ButtonCustomVariant::new(cx)
+            .color(cx.theme().danger.opacity(0.15))
+            .hover(cx.theme().danger.opacity(0.28))
+            .active(cx.theme().danger.opacity(0.36))
+            .foreground(cx.theme().danger)
+    } else if from_me {
+        ButtonCustomVariant::new(cx)
+            .color(cx.theme().primary_foreground.opacity(0.12))
+            .hover(cx.theme().primary_foreground.opacity(0.22))
+            .active(cx.theme().primary_foreground.opacity(0.30))
+            .foreground(cx.theme().primary_foreground)
+    } else {
+        ButtonCustomVariant::new(cx)
+            .color(cx.theme().muted)
+            .hover(cx.theme().accent)
+            .active(cx.theme().accent)
+            .foreground(cx.theme().foreground)
+    }
+}
 
 fn render_top_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
     let status_tag = if shell.wa_state.is_connected() {
@@ -86,6 +112,20 @@ fn render_top_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                         .disabled(shell.syncing_contacts)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.sync_contacts(window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("toggle-notifications")
+                        .ghost()
+                        .small()
+                        .label(if shell.config.notifications_enabled {
+                            "Notif On"
+                        } else {
+                            "Notif Off"
+                        })
+                        .tooltip("Toggle Windows desktop notifications")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_notifications(window, cx);
                         })),
                 )
                 .child(
@@ -165,6 +205,7 @@ fn render_chat_row(
         .id(row.element_id.clone())
         .w_full()
         .h(px(CHAT_ROW_HEIGHT_PX))
+        .overflow_hidden()
         .px_3()
         .py_2()
         .rounded(cx.theme().radius)
@@ -198,6 +239,8 @@ fn render_chat_row(
                     div()
                         .flex_1()
                         .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
                         .font_medium()
                         .text_sm()
                         .truncate()
@@ -206,6 +249,7 @@ fn render_chat_row(
                 .child(
                     div()
                         .flex()
+                        .flex_shrink_0()
                         .items_center()
                         .gap_1()
                         .when(row.is_pinned, |this| {
@@ -232,6 +276,8 @@ fn render_chat_row(
                     div()
                         .flex_1()
                         .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
                         .truncate()
@@ -434,44 +480,71 @@ fn render_media_content(
     );
 
     if is_inline_image {
+        let is_sticker = row.msg_type == MessageType::Sticker;
+        let box_w = if is_sticker {
+            px(STICKER_BOX_SIZE)
+        } else {
+            px(IMAGE_BOX_W)
+        };
+        let box_h = if is_sticker {
+            px(STICKER_BOX_SIZE)
+        } else {
+            px(IMAGE_BOX_H)
+        };
+
+        let frame = div()
+            .w(box_w)
+            .h(box_h)
+            .flex_shrink_0()
+            .overflow_hidden()
+            .rounded(cx.theme().radius)
+            .bg(cx.theme().muted)
+            .flex()
+            .items_center()
+            .justify_center();
+
         if privacy_blur {
             return Some(
-                div()
-                    .text_xs()
-                    .opacity(0.85)
-                    .child("[Media hidden by privacy blur]")
+                frame
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("[Media hidden by privacy blur]"),
+                    )
                     .into_any_element(),
             );
         }
 
-        let content = match media_entry {
+        let inner = match media_entry {
             Some(MediaEntry::Ready(path)) => {
                 let click_path = path.clone();
                 let img_path = path.clone();
-                let max_side = if row.msg_type == MessageType::Sticker {
-                    px(160.)
+                let fit = if is_sticker {
+                    ObjectFit::Contain
                 } else {
-                    px(280.)
+                    ObjectFit::Cover
                 };
                 div()
                     .id(SharedString::from(format!("img-{}", row.message_id)))
+                    .w(box_w)
+                    .h(box_h)
+                    .overflow_hidden()
                     .cursor_pointer()
                     .on_click(move |_, window, cx| {
                         open_image_lightbox(click_path.clone(), window, cx);
                     })
-                    .child(
-                        img(img_path)
-                            .max_w(max_side)
-                            .max_h(max_side)
-                            .rounded(cx.theme().radius)
-                            .object_fit(ObjectFit::Contain),
-                    )
+                    .child(img(img_path).w(box_w).h(box_h).object_fit(fit))
                     .into_any_element()
             }
             Some(MediaEntry::Loading) => div()
                 .text_xs()
-                .opacity(0.8)
-                .child("Loading image…")
+                .text_color(cx.theme().muted_foreground)
+                .child(if is_sticker {
+                    "Loading sticker…"
+                } else {
+                    "Loading image…"
+                })
                 .into_any_element(),
             other => {
                 let err_tip = if let Some(MediaEntry::Failed(err)) = other {
@@ -479,10 +552,11 @@ fn render_media_content(
                 } else {
                     None
                 };
-                let label = if err_tip.is_some() {
-                    "Retry Image"
-                } else {
-                    "Load Image"
+                let label = match (is_sticker, err_tip.is_some()) {
+                    (true, true) => "Retry Sticker",
+                    (true, false) => "Load Sticker",
+                    (false, true) => "Retry Image",
+                    (false, false) => "Load Image",
                 };
                 let msg_id = row.message_id.clone();
                 let mime = row.mimetype.clone();
@@ -510,7 +584,8 @@ fn render_media_content(
                 btn.into_any_element()
             }
         };
-        return Some(content);
+
+        return Some(frame.child(inner).into_any_element());
     }
 
     if is_attachment {
@@ -610,11 +685,23 @@ fn render_message_bubble(
     };
 
     let media_el = render_media_content(row, media_entry, privacy_blur, shell_entity.clone(), cx);
-    let body_text: SharedString = if privacy_blur && !row.body_text.is_empty() {
+    let is_sticker_failed = row.msg_type == MessageType::Sticker
+        && matches!(media_entry, Some(MediaEntry::Failed(_)));
+
+    let body_text: SharedString = if row.msg_type == MessageType::Sticker {
+        if is_sticker_failed {
+            "Sticker tidak dapat dimuat".into()
+        } else {
+            SharedString::default()
+        }
+    } else if privacy_blur && !row.body_text.is_empty() {
         "••••••••••••••••••••••••".into()
     } else {
         row.body_text.clone()
     };
+
+    let normal_action = bubble_action_variant(row.from_me, false, cx);
+    let danger_action = bubble_action_variant(row.from_me, true, cx);
 
     let reply_id = row.message_id.clone();
     let star_id = row.message_id.clone();
@@ -632,7 +719,10 @@ fn render_message_bubble(
         .when(!row.from_me, |r| r.justify_start())
         .child(
             div()
-                .max_w(px(540.))
+                .when(row.msg_type == MessageType::Image, |b| {
+                    b.w(px(IMAGE_BOX_W + 24.0)).overflow_hidden()
+                })
+                .when(row.msg_type != MessageType::Image, |b| b.max_w(px(540.)))
                 .px_3()
                 .py_2()
                 .rounded(cx.theme().radius_lg)
@@ -695,7 +785,7 @@ fn render_message_bubble(
                                         row.message_id
                                     )))
                                     .xsmall()
-                                    .ghost()
+                                    .custom(normal_action)
                                     .label("Reply")
                                     .on_click(move |_, _, cx| {
                                         entity_for_reply.update(cx, |shell, cx| {
@@ -709,7 +799,7 @@ fn render_message_bubble(
                                         row.message_id
                                     )))
                                     .xsmall()
-                                    .ghost()
+                                    .custom(normal_action)
                                     .label(if is_starred { "Unstar" } else { "Star" })
                                     .on_click(move |_, window, cx| {
                                         entity_for_star.update(cx, |shell, cx| {
@@ -728,7 +818,7 @@ fn render_message_bubble(
                                         row.message_id
                                     )))
                                     .xsmall()
-                                    .ghost()
+                                    .custom(danger_action)
                                     .label("Delete")
                                     .on_click(move |_, window, cx| {
                                         let entity = entity_for_del.clone();
