@@ -1,0 +1,1226 @@
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::dialog::{DialogClose, DialogFooter};
+use gpui_kit::component::input::Input;
+use gpui_kit::component::message_scroller::MessageScroller;
+use gpui_kit::component::progress::Progress;
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tag::Tag;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _, WindowExt as _,
+    v_virtual_list,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use whatsapp_api::MessageType;
+
+use crate::media::{MediaEntry, open_path_in_windows};
+use crate::shell::{
+    AppShell, CHAT_ROW_HEIGHT_PX, ChatFilterTab, ChatRowItem, MessageRowItem, format_timestamp,
+};
+
+fn render_top_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
+    let status_tag = if shell.wa_state.is_connected() {
+        Tag::success().small().child("WhatsApp Connected")
+    } else {
+        Tag::warning().small().child(shell.wa_state.label())
+    };
+
+    let realtime_tag = if shell.socket_connected {
+        Tag::info().small().outline().child("Live")
+    } else {
+        Tag::secondary().small().outline().child("Reconnecting…")
+    };
+
+    let presence_label = if shell.config.presence_available {
+        "Online"
+    } else {
+        "Invisible"
+    };
+
+    div()
+        .h(px(48.))
+        .px_4()
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().title_bar)
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(div().font_semibold().child("WhatsApp Homelab"))
+                .child(status_tag)
+                .child(realtime_tag),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("toggle-presence")
+                        .ghost()
+                        .small()
+                        .label(presence_label)
+                        .tooltip("Toggle WhatsApp Online/Invisible presence")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_presence(window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("sync-contacts")
+                        .ghost()
+                        .small()
+                        .label(if shell.syncing_contacts {
+                            "Syncing…"
+                        } else {
+                            "Sync Contacts"
+                        })
+                        .loading(shell.syncing_contacts)
+                        .disabled(shell.syncing_contacts)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.sync_contacts(window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("privacy-blur")
+                        .ghost()
+                        .small()
+                        .icon(if shell.config.privacy_blur {
+                            IconName::EyeOff
+                        } else {
+                            IconName::Eye
+                        })
+                        .label(if shell.config.privacy_blur {
+                            "Blur On"
+                        } else {
+                            "Blur Off"
+                        })
+                        .tooltip("Toggle Privacy Blur (Alt + /)")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_privacy_blur(window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("refresh-workspace")
+                        .ghost()
+                        .small()
+                        .label("Refresh")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.refresh_status_and_chats(window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("toggle-theme")
+                        .ghost()
+                        .small()
+                        .label(if shell.config.dark_mode {
+                            "Light"
+                        } else {
+                            "Dark"
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_theme(window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("workspace-signout")
+                        .ghost()
+                        .small()
+                        .label("Sign Out")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.sign_out(window, cx);
+                        })),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_chat_row(
+    row: &ChatRowItem,
+    is_selected: bool,
+    privacy_blur: bool,
+    cx: &mut Context<AppShell>,
+) -> AnyElement {
+    let chat_id = row.id.clone();
+    let unread = row.unread_count;
+    let display_name: SharedString = if privacy_blur {
+        "••••••••••".into()
+    } else {
+        row.display_name.clone()
+    };
+    let preview: SharedString = if privacy_blur {
+        "••••••••••••••••".into()
+    } else {
+        row.preview.clone()
+    };
+
+    div()
+        .id(row.element_id.clone())
+        .w_full()
+        .h(px(CHAT_ROW_HEIGHT_PX))
+        .px_3()
+        .py_2()
+        .rounded(cx.theme().radius)
+        .cursor_pointer()
+        .bg(if is_selected {
+            cx.theme().list_active
+        } else {
+            cx.theme().transparent
+        })
+        .hover(|style| {
+            style.bg(if is_selected {
+                cx.theme().list_active
+            } else {
+                cx.theme().list_hover
+            })
+        })
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.select_chat(chat_id.clone(), window, cx);
+        }))
+        .flex()
+        .flex_col()
+        .justify_center()
+        .gap_1()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_medium()
+                        .text_sm()
+                        .truncate()
+                        .child(display_name),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .when(row.is_pinned, |this| {
+                            this.child(Tag::secondary().xsmall().outline().child("Pin"))
+                        })
+                        .when(row.is_muted, |this| {
+                            this.child(Tag::secondary().xsmall().outline().child("Muted"))
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(row.time_label.clone()),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .truncate()
+                        .child(preview),
+                )
+                .when(unread > 0, |this| {
+                    this.child(
+                        Tag::primary()
+                            .xsmall()
+                            .rounded_full()
+                            .child(row.unread_label.clone()),
+                    )
+                }),
+        )
+        .into_any_element()
+}
+
+fn render_filter_tab_btn(
+    id: &'static str,
+    label: &'static str,
+    tab: ChatFilterTab,
+    current: ChatFilterTab,
+    cx: &mut Context<AppShell>,
+) -> Button {
+    let active = tab == current;
+    let btn = Button::new(id)
+        .xsmall()
+        .label(label)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.set_chat_filter(tab, cx);
+        }));
+    if active { btn.primary() } else { btn.ghost() }
+}
+
+fn render_sidebar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
+    let is_empty = shell.filtered_chat_indices.is_empty();
+    let privacy_blur = shell.config.privacy_blur;
+
+    div()
+        .w(px(320.))
+        .h_full()
+        .flex_shrink_0()
+        .border_r_1()
+        .border_color(cx.theme().sidebar_border)
+        .bg(cx.theme().sidebar)
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .p_3()
+                .border_b_1()
+                .border_color(cx.theme().sidebar_border)
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    Input::new(&shell.chat_search_input)
+                        .prefix(IconName::Search)
+                        .cleanable(true),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(render_filter_tab_btn(
+                            "filter-all",
+                            "All",
+                            ChatFilterTab::All,
+                            shell.chat_filter,
+                            cx,
+                        ))
+                        .child(render_filter_tab_btn(
+                            "filter-unread",
+                            "Unread",
+                            ChatFilterTab::Unread,
+                            shell.chat_filter,
+                            cx,
+                        ))
+                        .child(render_filter_tab_btn(
+                            "filter-archived",
+                            "Archived",
+                            ChatFilterTab::Archived,
+                            shell.chat_filter,
+                            cx,
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .when(is_empty, |this| {
+                    this.child(
+                        div()
+                            .p_4()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(if shell.loading_chats {
+                                "Loading chats…"
+                            } else {
+                                "No chats found."
+                            }),
+                    )
+                })
+                .when(!is_empty, |this| {
+                    this.child(
+                        v_virtual_list(
+                            cx.entity(),
+                            "chat-list-virtual",
+                            shell.chat_item_sizes.clone(),
+                            move |shell, visible_range, _window, cx| {
+                                let selected_id = shell.selected_chat_id.as_deref();
+                                let blur = shell.config.privacy_blur;
+                                visible_range
+                                    .filter_map(|ix| shell.filtered_chat_indices.get(ix).copied())
+                                    .filter_map(|row_ix| shell.chat_rows.get(row_ix))
+                                    .map(|row| {
+                                        render_chat_row(
+                                            row,
+                                            selected_id == Some(row.id.as_str()),
+                                            blur,
+                                            cx,
+                                        )
+                                    })
+                                    .collect()
+                            },
+                        )
+                        .track_scroll(&shell.chat_list_scroll)
+                        .p_2(),
+                    )
+                    .vertical_scrollbar(&shell.chat_list_scroll)
+                }),
+        )
+        .when(privacy_blur, |this| {
+            this.child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .border_t_1()
+                    .border_color(cx.theme().sidebar_border)
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Privacy blur active (Alt+/)"),
+            )
+        })
+        .into_any_element()
+}
+
+fn open_image_lightbox(path: PathBuf, window: &mut Window, cx: &mut App) {
+    window.open_dialog(cx, move |dialog, _, _| {
+        let open_path = path.clone();
+        let display_path = path.clone();
+        dialog
+            .title("Media Preview")
+            .w(px(820.))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        img(display_path)
+                            .max_w(px(760.))
+                            .max_h(px(540.))
+                            .object_fit(ObjectFit::Contain),
+                    ),
+            )
+            .footer(
+                DialogFooter::new()
+                    .gap_2()
+                    .child(
+                        Button::new("lightbox-open-os")
+                            .outline()
+                            .label("Open in Windows")
+                            .on_click(move |_, _, _| {
+                                let _ = open_path_in_windows(&open_path);
+                            }),
+                    )
+                    .child(
+                        DialogClose::new().child(Button::new("lightbox-close").primary().label("Close")),
+                    ),
+            )
+    });
+}
+
+fn render_media_content(
+    row: &MessageRowItem,
+    media_entry: Option<&MediaEntry>,
+    privacy_blur: bool,
+    shell_entity: Entity<AppShell>,
+    cx: &App,
+) -> Option<AnyElement> {
+    let is_inline_image = matches!(row.msg_type, MessageType::Image | MessageType::Sticker);
+    let is_attachment = matches!(
+        row.msg_type,
+        MessageType::Document | MessageType::Video | MessageType::Ptv | MessageType::Audio
+    );
+
+    if is_inline_image {
+        if privacy_blur {
+            return Some(
+                div()
+                    .text_xs()
+                    .opacity(0.85)
+                    .child("[Media hidden by privacy blur]")
+                    .into_any_element(),
+            );
+        }
+
+        let content = match media_entry {
+            Some(MediaEntry::Ready(path)) => {
+                let click_path = path.clone();
+                let img_path = path.clone();
+                let max_side = if row.msg_type == MessageType::Sticker {
+                    px(160.)
+                } else {
+                    px(280.)
+                };
+                div()
+                    .id(SharedString::from(format!("img-{}", row.message_id)))
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| {
+                        open_image_lightbox(click_path.clone(), window, cx);
+                    })
+                    .child(
+                        img(img_path)
+                            .max_w(max_side)
+                            .max_h(max_side)
+                            .rounded(cx.theme().radius)
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .into_any_element()
+            }
+            Some(MediaEntry::Loading) => div()
+                .text_xs()
+                .opacity(0.8)
+                .child("Loading image…")
+                .into_any_element(),
+            other => {
+                let err_tip = if let Some(MediaEntry::Failed(err)) = other {
+                    Some(err.clone())
+                } else {
+                    None
+                };
+                let label = if err_tip.is_some() {
+                    "Retry Image"
+                } else {
+                    "Load Image"
+                };
+                let msg_id = row.message_id.clone();
+                let mime = row.mimetype.clone();
+                let name = row.file_name.as_ref().map(|s| s.to_string());
+                let entity = shell_entity.clone();
+                let mut btn = Button::new(SharedString::from(format!("load-img-{}", row.message_id)))
+                    .xsmall()
+                    .outline()
+                    .label(label)
+                    .on_click(move |_, window, cx| {
+                        entity.update(cx, |shell, cx| {
+                            shell.ensure_media_loaded(
+                                msg_id.clone(),
+                                mime.clone(),
+                                name.clone(),
+                                false,
+                                window,
+                                cx,
+                            );
+                        });
+                    });
+                if let Some(tip) = err_tip {
+                    btn = btn.tooltip(tip);
+                }
+                btn.into_any_element()
+            }
+        };
+        return Some(content);
+    }
+
+    if is_attachment {
+        let label = row
+            .file_name
+            .clone()
+            .unwrap_or_else(|| SharedString::from(row.media_tag.unwrap_or("[Attachment]")));
+        let size_text = row.file_size_label.clone();
+        let is_loading = matches!(media_entry, Some(MediaEntry::Loading));
+        let ready_path = match media_entry {
+            Some(MediaEntry::Ready(p)) => Some(p.clone()),
+            _ => None,
+        };
+        let msg_id = row.message_id.clone();
+        let mime = row.mimetype.clone();
+        let name = row.file_name.as_ref().map(|s| s.to_string());
+        let entity = shell_entity.clone();
+
+        return Some(
+            div()
+                .p_2()
+                .rounded(cx.theme().radius)
+                .bg(cx.theme().muted)
+                .text_color(cx.theme().foreground)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(div().text_xs().font_medium().truncate().child(label))
+                        .when_some(size_text, |this, sz| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(sz),
+                            )
+                        }),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("open-att-{}", row.message_id)))
+                        .xsmall()
+                        .outline()
+                        .label(if is_loading {
+                            "Downloading…"
+                        } else if ready_path.is_some() {
+                            "Open"
+                        } else {
+                            "Download & Open"
+                        })
+                        .disabled(is_loading)
+                        .on_click(move |_, window, cx| {
+                            if let Some(p) = &ready_path {
+                                entity.update(cx, |shell, cx| shell.open_path(p, window, cx));
+                            } else {
+                                entity.update(cx, |shell, cx| {
+                                    shell.ensure_media_loaded(
+                                        msg_id.clone(),
+                                        mime.clone(),
+                                        name.clone(),
+                                        true,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
+                )
+                .into_any_element(),
+        );
+    }
+
+    row.media_tag
+        .map(|badge| div().text_xs().font_medium().child(badge).into_any_element())
+}
+
+fn render_message_bubble(
+    row: &MessageRowItem,
+    media_entry: Option<&MediaEntry>,
+    privacy_blur: bool,
+    shell_entity: Entity<AppShell>,
+    cx: &App,
+) -> AnyElement {
+    let bubble_bg = if row.from_me {
+        cx.theme().primary
+    } else {
+        cx.theme().secondary
+    };
+    let bubble_fg = if row.from_me {
+        cx.theme().primary_foreground
+    } else {
+        cx.theme().secondary_foreground
+    };
+
+    let media_el = render_media_content(row, media_entry, privacy_blur, shell_entity.clone(), cx);
+    let body_text: SharedString = if privacy_blur && !row.body_text.is_empty() {
+        "••••••••••••••••••••••••".into()
+    } else {
+        row.body_text.clone()
+    };
+
+    let reply_id = row.message_id.clone();
+    let star_id = row.message_id.clone();
+    let del_id = row.message_id.clone();
+    let is_starred = row.is_starred;
+    let entity_for_reply = shell_entity.clone();
+    let entity_for_star = shell_entity.clone();
+    let entity_for_del = shell_entity;
+
+    div()
+        .id(row.element_id.clone())
+        .w_full()
+        .flex()
+        .when(row.from_me, |r| r.justify_end())
+        .when(!row.from_me, |r| r.justify_start())
+        .child(
+            div()
+                .max_w(px(540.))
+                .px_3()
+                .py_2()
+                .rounded(cx.theme().radius_lg)
+                .bg(bubble_bg)
+                .text_color(bubble_fg)
+                .flex()
+                .flex_col()
+                .gap_1()
+                .when_some(row.sender_label.clone(), |this, name| {
+                    let display = if privacy_blur {
+                        SharedString::from("••••••••")
+                    } else {
+                        name
+                    };
+                    this.child(div().text_xs().font_semibold().child(display))
+                })
+                .when_some(row.quoted_author.clone(), |this, author| {
+                    let q_author = if privacy_blur {
+                        SharedString::from("••••••")
+                    } else {
+                        author
+                    };
+                    let q_text = if privacy_blur {
+                        SharedString::from("••••••••••••")
+                    } else {
+                        row.quoted_text.clone().unwrap_or_default()
+                    };
+                    this.child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .rounded(cx.theme().radius)
+                            .bg(cx.theme().muted)
+                            .text_color(cx.theme().muted_foreground)
+                            .flex()
+                            .flex_col()
+                            .child(div().text_xs().font_medium().child(q_author))
+                            .child(div().text_xs().truncate().child(q_text)),
+                    )
+                })
+                .when_some(media_el, |this, el| this.child(el))
+                .when(!body_text.is_empty(), |this| {
+                    this.child(div().text_sm().child(body_text))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .pt_0p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "reply-{}",
+                                        row.message_id
+                                    )))
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Reply")
+                                    .on_click(move |_, _, cx| {
+                                        entity_for_reply.update(cx, |shell, cx| {
+                                            shell.set_reply_target(&reply_id, cx);
+                                        });
+                                    }),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "star-{}",
+                                        row.message_id
+                                    )))
+                                    .xsmall()
+                                    .ghost()
+                                    .label(if is_starred { "Unstar" } else { "Star" })
+                                    .on_click(move |_, window, cx| {
+                                        entity_for_star.update(cx, |shell, cx| {
+                                            shell.toggle_star_message(
+                                                star_id.clone(),
+                                                is_starred,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "del-msg-{}",
+                                        row.message_id
+                                    )))
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Delete")
+                                    .on_click(move |_, window, cx| {
+                                        let entity = entity_for_del.clone();
+                                        let id_to_delete = del_id.clone();
+                                        window.open_alert_dialog(cx, move |alert, _, _| {
+                                            let entity = entity.clone();
+                                            let id_to_delete = id_to_delete.clone();
+                                            alert
+                                                .title("Delete this message?")
+                                                .description("This removes the message for you on this account.")
+                                                .confirm()
+                                                .ok_text("Delete")
+                                                .ok_variant(ButtonVariant::Danger)
+                                                .on_ok(move |_, window, cx| {
+                                                    entity.update(cx, |shell, cx| {
+                                                        shell.delete_message_confirmed(
+                                                            id_to_delete.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                    true
+                                                })
+                                        });
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .text_xs()
+                                .opacity(0.75)
+                                .when(is_starred, |this| this.child("★"))
+                                .child(row.time_label.clone())
+                                .when(!row.tick_label.is_empty(), |this| {
+                                    this.child(row.tick_label)
+                                }),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_search_panel(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
+    let blur = shell.config.privacy_blur;
+
+    div()
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().secondary)
+        .p_3()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().flex_1().child(Input::new(&shell.message_search_input)))
+                .child(
+                    Button::new("run-msg-search")
+                        .primary()
+                        .small()
+                        .label(if shell.searching_messages {
+                            "Searching…"
+                        } else {
+                            "Search"
+                        })
+                        .loading(shell.searching_messages)
+                        .disabled(shell.searching_messages)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.run_message_search(window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("close-msg-search")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Close)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_message_search(window, cx);
+                        })),
+                ),
+        )
+        .when(!shell.message_search_results.is_empty(), |this| {
+            this.child(
+                div()
+                    .id("msg-search-results")
+                    .max_h(px(180.))
+                    .overflow_y_scrollbar()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(shell.message_search_results.iter().map(|res| {
+                        let chat_id = res.chat_id.clone();
+                        let title = if blur {
+                            "••••••••".to_string()
+                        } else {
+                            res.chat_name
+                                .clone()
+                                .unwrap_or_else(|| res.chat_id.clone())
+                        };
+                        let snippet = if blur {
+                            "••••••••••••••••".to_string()
+                        } else {
+                            res.text.clone().unwrap_or_else(|| "[Media]".to_string())
+                        };
+                        let time = format_timestamp(res.timestamp);
+
+                        div()
+                            .id(SharedString::from(format!("search-hit-{}", res.id)))
+                            .p_2()
+                            .rounded(cx.theme().radius)
+                            .bg(cx.theme().background)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().list_hover))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_search_result(chat_id.clone(), window, cx);
+                            }))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(div().text_xs().font_semibold().child(title))
+                                    .child(div().text_xs().truncate().child(snippet)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(time),
+                            )
+                    })),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_conversation(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
+    let Some(chat) = shell.active_chat() else {
+        return div()
+            .flex_1()
+            .h_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .child(div().text_lg().font_medium().child("Select a conversation"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Choose a chat on the left to read and send messages in real time."),
+            )
+            .into_any_element();
+    };
+
+    let raw_name = if chat.name.trim().is_empty() {
+        chat.id.clone()
+    } else {
+        chat.name.clone()
+    };
+    let chat_name = if shell.config.privacy_blur {
+        "••••••••••".to_string()
+    } else {
+        raw_name.clone()
+    };
+    let is_pinned = chat.is_pinned.unwrap_or(false);
+    let is_muted = chat.is_muted.unwrap_or(false);
+    let is_archived = chat.is_archived.unwrap_or(false);
+    let is_typing = shell
+        .typing_by_chat
+        .get(&chat.id)
+        .copied()
+        .unwrap_or(false);
+
+    let message_rows = Rc::clone(&shell.message_rows);
+    let shell_entity = cx.entity();
+    let mut row_style = StyleRefinement::default();
+    row_style.padding.bottom = Some(px(8.).into());
+
+    div()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .h(px(54.))
+                .px_4()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().group_box)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(div().font_semibold().truncate().child(chat_name))
+                        .when(is_typing, |this| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().primary)
+                                    .child("typing…"),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .when(shell.has_more_messages, |this| {
+                            this.child(
+                                Button::new("load-older")
+                                    .outline()
+                                    .xsmall()
+                                    .label(if shell.loading_messages {
+                                        "Loading…"
+                                    } else {
+                                        "Load Older"
+                                    })
+                                    .disabled(shell.loading_messages)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.load_older_messages(window, cx);
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new("toggle-msg-search")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Search)
+                                .label("Search")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_message_search(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("pin-chat")
+                                .ghost()
+                                .xsmall()
+                                .label(if is_pinned { "Unpin" } else { "Pin" })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_pin_active_chat(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("mute-chat")
+                                .ghost()
+                                .xsmall()
+                                .label(if is_muted { "Unmute" } else { "Mute" })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_mute_active_chat(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("archive-chat")
+                                .ghost()
+                                .xsmall()
+                                .label(if is_archived { "Unarchive" } else { "Archive" })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_archive_active_chat(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("unread-chat")
+                                .ghost()
+                                .xsmall()
+                                .label("Unread")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.mark_active_chat_unread(window, cx);
+                                })),
+                        )
+                        .child({
+                            let entity = cx.entity();
+                            let confirm_name = raw_name;
+                            Button::new("delete-chat")
+                                .danger()
+                                .xsmall()
+                                .label("Delete")
+                                .on_click(move |_, window, cx| {
+                                    let entity = entity.clone();
+                                    let title = format!("Delete \"{}\"?", confirm_name);
+                                    window.open_alert_dialog(cx, move |alert, _, _| {
+                                        let entity = entity.clone();
+                                        alert
+                                            .title(title.clone())
+                                            .description("This permanently removes the conversation from your WhatsApp session.")
+                                            .confirm()
+                                            .ok_text("Delete")
+                                            .ok_variant(ButtonVariant::Danger)
+                                            .on_ok(move |_, window, cx| {
+                                                entity.update(cx, |shell, cx| {
+                                                    shell.delete_active_chat_confirmed(window, cx);
+                                                });
+                                                true
+                                            })
+                                    });
+                                })
+                        }),
+                ),
+        )
+        .when(shell.message_search_open, |this| {
+            this.child(render_search_panel(shell, cx))
+        })
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .when(shell.loading_messages && shell.message_rows.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .p_4()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Loading messages…"),
+                    )
+                })
+                .when(!shell.message_rows.is_empty(), |this| {
+                    this.child(
+                        MessageScroller::new(
+                            "messages-scroller",
+                            shell.message_scroller.clone(),
+                            move |ix, _window, cx| {
+                                let state = shell_entity.read(cx);
+                                let blur = state.config.privacy_blur;
+                                if let Some(row) = message_rows.get(ix) {
+                                    let media_entry = state.media_cache.get(&row.message_id);
+                                    render_message_bubble(
+                                        row,
+                                        media_entry,
+                                        blur,
+                                        shell_entity.clone(),
+                                        cx,
+                                    )
+                                } else {
+                                    div().into_any_element()
+                                }
+                            },
+                        )
+                        .with_row_style(row_style)
+                        .with_bottom_fade(cx.theme().background)
+                        .flex_1()
+                        .min_h_0(),
+                    )
+                }),
+        )
+        .when_some(shell.active_upload.clone(), |this, upload| {
+            this.child(
+                div()
+                    .px_4()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().secondary)
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .child(upload.file_name)
+                            .child(upload.stage_label),
+                    )
+                    .child(Progress::new("media-upload-progress").value(upload.progress)),
+            )
+        })
+        .when_some(shell.reply_target.clone(), |this, reply| {
+            this.child(
+                div()
+                    .px_4()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().secondary)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(cx.theme().primary)
+                                    .child(format!("Replying to {}", reply.sender_name)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .truncate()
+                                    .child(if shell.config.privacy_blur {
+                                        SharedString::from("••••••••••••")
+                                    } else {
+                                        reply.preview
+                                    }),
+                            ),
+                    )
+                    .child(
+                        Button::new("cancel-reply")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.clear_reply_target(cx);
+                            })),
+                    ),
+            )
+        })
+        .child(
+            div()
+                .p_3()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().group_box)
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("attach-media")
+                        .outline()
+                        .icon(IconName::Plus)
+                        .tooltip("Attach image, video, audio, or document")
+                        .disabled(shell.active_upload.is_some())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.pick_and_send_media(window, cx);
+                        })),
+                )
+                .child(div().flex_1().child(Input::new(&shell.composer_input)))
+                .child(
+                    Button::new("send-message")
+                        .primary()
+                        .label(if shell.sending_message {
+                            "Sending…"
+                        } else {
+                            "Send"
+                        })
+                        .loading(shell.sending_message)
+                        .disabled(shell.sending_message)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.send_current_message(window, cx);
+                        })),
+                ),
+        )
+        .into_any_element()
+}
+
+pub fn render_workspace(
+    shell: &AppShell,
+    _window: &mut Window,
+    cx: &mut Context<AppShell>,
+) -> AnyElement {
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .child(render_top_bar(shell, cx))
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_row()
+                .child(render_sidebar(shell, cx))
+                .child(render_conversation(shell, cx)),
+        )
+        .into_any_element()
+}

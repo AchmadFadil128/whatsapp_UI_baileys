@@ -42,3 +42,6 @@ Thumbs.db
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# rust desktop client
+desktop/target/
