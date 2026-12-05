@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod media;
 mod notify;
 mod runtime;
@@ -43,7 +45,7 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(860.), px(580.))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("WhatsApp Homelab".into()),
+                    title: Some("WhatsApp HL".into()),
                     ..Default::default()
                 }),
                 ..Default::default()

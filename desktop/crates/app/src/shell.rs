@@ -770,7 +770,7 @@ impl AppShell {
 
                 if should_notify {
                     if self.config.privacy_blur {
-                        notify::show_message_toast("WhatsApp Homelab", "New message received");
+                        notify::show_message_toast("WhatsApp HL", "New message received");
                     } else {
                         let chat_title = self
                             .chats

@@ -91,7 +91,7 @@ fn render_top_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                 .flex()
                 .items_center()
                 .gap_3()
-                .child(div().font_semibold().child("WhatsApp Homelab"))
+                .child(div().font_semibold().child("WhatsApp HL"))
                 .child(status_tag)
                 .child(realtime_tag),
         )

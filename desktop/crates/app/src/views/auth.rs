@@ -54,7 +54,7 @@ pub fn render_login(
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(div().text_xl().font_semibold().child("WhatsApp Homelab"))
+                        .child(div().text_xl().font_semibold().child("WhatsApp HL"))
                         .child(
                             div()
                                 .text_sm()

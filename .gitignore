@@ -45,3 +45,4 @@ next-env.d.ts
 
 # rust desktop client
 desktop/target/
+desktop/installer/output/
