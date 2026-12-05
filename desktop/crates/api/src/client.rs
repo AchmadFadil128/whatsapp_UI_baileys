@@ -11,7 +11,7 @@ use thiserror::Error;
 
 use crate::config::normalize_server_url;
 use crate::models::{
-    ApiResponse, Chat, DownloadedMedia, Message, PairingCodeData, SendMessageRequest,
+    ApiResponse, Chat, Contact, DownloadedMedia, Message, PairingCodeData, SendMessageRequest,
     SyncContactsResult, WhatsAppStatusData,
 };
 
@@ -333,6 +333,11 @@ impl ApiClient {
 
     pub async fn get_chats(&self) -> Result<Vec<Chat>, ApiError> {
         self.send_api_json(self.http.get(self.endpoint("/api/chats")))
+            .await
+    }
+
+    pub async fn get_contacts(&self) -> Result<Vec<Contact>, ApiError> {
+        self.send_api_json(self.http.get(self.endpoint("/api/contacts")))
             .await
     }
 

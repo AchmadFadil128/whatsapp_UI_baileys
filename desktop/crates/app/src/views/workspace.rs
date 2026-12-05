@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogClose, DialogFooter};
@@ -8,13 +9,14 @@ use gpui_kit::component::message_scroller::MessageScroller;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tag::Tag;
+use gpui_kit::component::text::{MarkdownExtensions, TextView};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _, WindowExt as _,
     v_virtual_list,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use whatsapp_api::MessageType;
+use whatsapp_api::{MessageType, replace_mentions_with_names, to_safe_href};
 
 use crate::media::{MediaEntry, open_path_in_windows};
 use crate::shell::{
@@ -24,6 +26,12 @@ use crate::shell::{
 const IMAGE_BOX_W: f32 = 280.0;
 const IMAGE_BOX_H: f32 = 220.0;
 const STICKER_BOX_SIZE: f32 = 160.0;
+
+fn wa_markdown_extensions() -> MarkdownExtensions {
+    static EXT: OnceLock<MarkdownExtensions> = OnceLock::new();
+    EXT.get_or_init(|| MarkdownExtensions::default().raw_html(false))
+        .clone()
+}
 
 fn bubble_action_variant(from_me: bool, is_danger: bool, cx: &App) -> ButtonCustomVariant {
     if is_danger {
@@ -688,20 +696,69 @@ fn render_message_bubble(
     let is_sticker_failed = row.msg_type == MessageType::Sticker
         && matches!(media_entry, Some(MediaEntry::Failed(_)));
 
-    let body_text: SharedString = if row.msg_type == MessageType::Sticker {
+    let body_el: Option<AnyElement> = if row.msg_type == MessageType::Sticker {
         if is_sticker_failed {
-            "Sticker tidak dapat dimuat".into()
+            Some(
+                div()
+                    .text_sm()
+                    .child("Sticker tidak dapat dimuat")
+                    .into_any_element(),
+            )
         } else {
-            SharedString::default()
+            None
         }
-    } else if privacy_blur && !row.body_text.is_empty() {
-        "••••••••••••••••••••••••".into()
+    } else if row.body_markdown.is_empty() {
+        None
+    } else if privacy_blur {
+        Some(
+            div()
+                .text_sm()
+                .child("••••••••••••••••••••••••")
+                .into_any_element(),
+        )
     } else {
-        row.body_text.clone()
+        Some(
+            div()
+                .min_w_0()
+                .child(
+                    TextView::markdown(
+                        SharedString::from(format!("msg-body-{}", row.message_id)),
+                        row.body_markdown.clone(),
+                    )
+                    .min_w_0()
+                    .text_sm()
+                    .text_color(bubble_fg)
+                    .selectable(true)
+                    .markdown_extensions(wa_markdown_extensions())
+                    .on_link_click(|url, event, _window, cx| {
+                        let activate = match event {
+                            ClickEvent::Mouse(click) => {
+                                matches!(click.up.button, MouseButton::Left | MouseButton::Middle)
+                            }
+                            ClickEvent::Keyboard(_) => true,
+                            ClickEvent::Touch(click) => !click.long_press,
+                        };
+                        if !activate || url.starts_with("wa-mention:") {
+                            return;
+                        }
+                        if let Some(safe_url) = to_safe_href(url.as_ref()) {
+                            cx.open_url(&safe_url);
+                        }
+                    }),
+                )
+                .into_any_element(),
+        )
+    };
+
+    let copy_text = if !privacy_blur && !row.copy_text.is_empty() {
+        Some(row.copy_text.clone())
+    } else {
+        None
     };
 
     let normal_action = bubble_action_variant(row.from_me, false, cx);
     let danger_action = bubble_action_variant(row.from_me, true, cx);
+    let copy_action_variant = normal_action;
 
     let reply_id = row.message_id.clone();
     let star_id = row.message_id.clone();
@@ -764,9 +821,7 @@ fn render_message_bubble(
                     )
                 })
                 .when_some(media_el, |this, el| this.child(el))
-                .when(!body_text.is_empty(), |this| {
-                    this.child(div().text_sm().child(body_text))
-                })
+                .when_some(body_el, |this, el| this.child(el))
                 .child(
                     div()
                         .flex()
@@ -779,6 +834,22 @@ fn render_message_bubble(
                                 .flex()
                                 .items_center()
                                 .gap_1()
+                                .when_some(copy_text, |actions, text_to_copy| {
+                                    let copy_id =
+                                        SharedString::from(format!("copy-{}", row.message_id));
+                                    actions.child(
+                                        Button::new(copy_id)
+                                            .xsmall()
+                                            .custom(copy_action_variant)
+                                            .label("Copy")
+                                            .on_click(move |_, window, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    text_to_copy.to_string(),
+                                                ));
+                                                window.push_notification("Message copied", cx);
+                                            }),
+                                    )
+                                })
                                 .child(
                                     Button::new(SharedString::from(format!(
                                         "reply-{}",
@@ -927,7 +998,16 @@ fn render_search_panel(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEleme
                         let snippet = if blur {
                             "••••••••••••••••".to_string()
                         } else {
-                            res.text.clone().unwrap_or_else(|| "[Media]".to_string())
+                            let raw = res.text.as_deref().unwrap_or("[Media]");
+                            replace_mentions_with_names(raw, |id| {
+                                res.mentions
+                                    .as_ref()
+                                    .and_then(|m| m.get(id))
+                                    .map(String::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .or_else(|| shell.mention_names.get(id).map(String::as_str))
+                            })
                         };
                         let time = format_timestamp(res.timestamp);
 

@@ -320,6 +320,24 @@ pub struct SyncContactsResult {
     pub newly_mapped: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Contact {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub push_name: Option<String>,
+    #[serde(default)]
+    pub verified_name: Option<String>,
+    #[serde(default)]
+    pub phone: Option<String>,
+    #[serde(default)]
+    pub lid: Option<String>,
+    #[serde(default)]
+    pub profile_pic_url: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 pub struct DownloadedMedia {
     pub bytes: Vec<u8>,

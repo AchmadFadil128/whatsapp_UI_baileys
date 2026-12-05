@@ -13,9 +13,10 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use tokio::sync::mpsc;
 use whatsapp_api::{
-    ApiClient, ApiError, AppConfig, Chat, MediaUploadStage, Message, MessageType, RealtimeCommand,
-    RealtimeEvent, SignInOutcome, StoredSession, WhatsAppConnectionState, normalize_server_url,
-    spawn_realtime_client,
+    ApiClient, ApiError, AppConfig, Chat, Contact, MediaUploadStage, Message, MessageType,
+    RealtimeCommand, RealtimeEvent, SignInOutcome, StoredSession, WhatsAppConnectionState,
+    build_mention_lookup, format_message_plain_for_copy, format_message_to_markdown,
+    normalize_server_url, replace_mentions_with_names, spawn_realtime_client,
 };
 
 use crate::TogglePrivacyBlur;
@@ -84,7 +85,8 @@ pub struct MessageRowItem {
     pub file_name: Option<SharedString>,
     pub file_size_label: Option<SharedString>,
     pub mimetype: Option<String>,
-    pub body_text: SharedString,
+    pub body_markdown: SharedString,
+    pub copy_text: SharedString,
     pub time_label: SharedString,
     pub tick_label: &'static str,
 }
@@ -124,6 +126,8 @@ pub struct AppShell {
     pub connect_error: Option<String>,
 
     pub chats: Vec<Chat>,
+    pub contacts: Vec<Contact>,
+    pub mention_names: HashMap<String, String>,
     pub chat_rows: Vec<ChatRowItem>,
     pub filtered_chat_indices: Vec<usize>,
     pub chat_item_sizes: Rc<Vec<Size<Pixels>>>,
@@ -172,7 +176,20 @@ fn collapse_whitespace(input: &str) -> String {
     input.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn build_chat_row(chat: &Chat) -> ChatRowItem {
+fn resolve_from_msg_or_map<'a>(
+    id: &str,
+    msg_mentions: Option<&'a HashMap<String, String>>,
+    fallback: &'a HashMap<String, String>,
+) -> Option<&'a str> {
+    msg_mentions
+        .and_then(|m| m.get(id))
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| fallback.get(id).map(String::as_str))
+}
+
+fn build_chat_row(chat: &Chat, mention_names: &HashMap<String, String>) -> ChatRowItem {
     let raw_name = if chat.name.trim().is_empty() {
         chat.id.as_str()
     } else {
@@ -184,7 +201,10 @@ fn build_chat_row(chat: &Chat) -> ChatRowItem {
     } else {
         display_name
     };
-    let raw_preview = collapse_whitespace(&chat.last_message);
+    let with_mentions = replace_mentions_with_names(&chat.last_message, |id| {
+        mention_names.get(id).map(String::as_str)
+    });
+    let raw_preview = collapse_whitespace(&with_mentions);
     let preview = if raw_preview.is_empty() {
         "No messages yet".to_string()
     } else {
@@ -217,7 +237,11 @@ fn build_chat_row(chat: &Chat) -> ChatRowItem {
     }
 }
 
-fn build_message_row(msg: &Message, is_group: bool) -> MessageRowItem {
+fn build_message_row(
+    msg: &Message,
+    is_group: bool,
+    mention_names: &HashMap<String, String>,
+) -> MessageRowItem {
     let sender_label = if is_group && !msg.from_me {
         msg.sender_name
             .clone()
@@ -234,10 +258,13 @@ fn build_message_row(msg: &Message, is_group: bool) -> MessageRowItem {
             .sender_name
             .clone()
             .unwrap_or_else(|| quoted.sender.clone());
-        let text = quoted.text.clone().unwrap_or_else(|| "[Message]".to_string());
+        let raw_q = quoted.text.as_deref().unwrap_or("[Message]");
+        let resolved_q = replace_mentions_with_names(raw_q, |id| {
+            resolve_from_msg_or_map(id, msg.mentions.as_ref(), mention_names)
+        });
         (
             Some(SharedString::from(author)),
-            Some(SharedString::from(text)),
+            Some(SharedString::from(resolved_q)),
         )
     } else {
         (None, None)
@@ -264,6 +291,21 @@ fn build_message_row(msg: &Message, is_group: bool) -> MessageRowItem {
         .or_else(|| msg.media.as_ref().and_then(|m| m.caption.clone()))
         .unwrap_or_default();
 
+    let body_markdown = if body_text.is_empty() || msg.r#type == MessageType::Sticker {
+        String::new()
+    } else {
+        format_message_to_markdown(&body_text, msg.mentions.as_ref(), |id| {
+            mention_names.get(id).map(String::as_str)
+        })
+    };
+    let copy_text = if body_text.is_empty() {
+        String::new()
+    } else {
+        format_message_plain_for_copy(&body_text, msg.mentions.as_ref(), |id| {
+            mention_names.get(id).map(String::as_str)
+        })
+    };
+
     let tick_label = if msg.from_me {
         msg.status.map(|s| s.tick_label()).unwrap_or("")
     } else {
@@ -283,7 +325,8 @@ fn build_message_row(msg: &Message, is_group: bool) -> MessageRowItem {
         file_name,
         file_size_label,
         mimetype,
-        body_text: SharedString::from(body_text),
+        body_markdown: SharedString::from(body_markdown),
+        copy_text: SharedString::from(copy_text),
         time_label: SharedString::from(format_timestamp(msg.timestamp)),
         tick_label,
     }
@@ -413,6 +456,8 @@ impl AppShell {
             connect_loading: false,
             connect_error: None,
             chats: Vec::new(),
+            contacts: Vec::new(),
+            mention_names: HashMap::new(),
             chat_rows: Vec::new(),
             filtered_chat_indices: Vec::new(),
             chat_item_sizes: Rc::new(Vec::new()),
@@ -460,8 +505,17 @@ impl AppShell {
         }
     }
 
+    fn rebuild_mention_lookup(&mut self) {
+        self.mention_names = build_mention_lookup(&self.contacts, &self.chats);
+    }
+
     fn rebuild_chat_cache(&mut self) {
-        self.chat_rows = self.chats.iter().map(build_chat_row).collect();
+        let mention_names = &self.mention_names;
+        self.chat_rows = self
+            .chats
+            .iter()
+            .map(|c| build_chat_row(c, mention_names))
+            .collect();
         self.rebuild_filtered_chats();
     }
 
@@ -494,10 +548,11 @@ impl AppShell {
 
     fn rebuild_message_cache(&mut self) {
         let is_group = self.active_chat().is_some_and(|c| c.is_group);
+        let mention_names = &self.mention_names;
         let rows: Vec<MessageRowItem> = self
             .messages
             .iter()
-            .map(|msg| build_message_row(msg, is_group))
+            .map(|msg| build_message_row(msg, is_group, mention_names))
             .collect();
         self.message_rows = Rc::new(rows);
     }
@@ -735,7 +790,10 @@ impl AppShell {
                             .or_else(|| msg.media.as_ref().and_then(|m| m.caption.as_deref()))
                             .or_else(|| msg.r#type.media_badge())
                             .unwrap_or("New message");
-                        let mut clean_body = collapse_whitespace(raw_body);
+                        let with_mentions = replace_mentions_with_names(raw_body, |id| {
+                            resolve_from_msg_or_map(id, msg.mentions.as_ref(), &self.mention_names)
+                        });
+                        let mut clean_body = collapse_whitespace(&with_mentions);
                         if clean_body.chars().count() > 140 {
                             clean_body = clean_body.chars().take(137).collect::<String>() + "…";
                         }
@@ -885,12 +943,15 @@ impl AppShell {
     }
 
     fn bump_chat_from_message(&mut self, msg: &Message) {
-        let preview = msg
+        let raw_preview = msg
             .text
             .clone()
             .or_else(|| msg.media.as_ref().and_then(|m| m.caption.clone()))
             .or_else(|| msg.r#type.media_badge().map(str::to_string))
             .unwrap_or_default();
+        let preview = replace_mentions_with_names(&raw_preview, |id| {
+            resolve_from_msg_or_map(id, msg.mentions.as_ref(), &self.mention_names)
+        });
 
         if let Some(chat) = self.chats.iter_mut().find(|c| c.id == msg.chat_id) {
             if msg.timestamp >= chat.last_message_timestamp {
@@ -906,6 +967,18 @@ impl AppShell {
     }
 
     fn upsert_chat(&mut self, updated: Chat) {
+        if !updated.is_group {
+            let name = updated.name.trim();
+            if !name.is_empty() {
+                let raw_key = updated.id.split('@').next().unwrap_or(&updated.id);
+                let user_key = raw_key.split(':').next().unwrap_or(raw_key);
+                if user_key != name {
+                    self.mention_names
+                        .entry(user_key.to_string())
+                        .or_insert_with(|| name.to_string());
+                }
+            }
+        }
         if let Some(existing) = self.chats.iter_mut().find(|c| c.id == updated.id) {
             *existing = updated;
         } else {
@@ -1068,12 +1141,22 @@ impl AppShell {
         let client = self.client.clone();
         let rx = run_on_tokio(async move {
             let status = client.get_whatsapp_status().await?;
-            let chats = if status.state.is_connected() {
-                client.get_chats().await?
+            let (chats, contacts) = if status.state.is_connected() {
+                let (chats_res, contacts_res) =
+                    tokio::join!(client.get_chats(), client.get_contacts());
+                let chats = chats_res?;
+                let contacts = match contacts_res {
+                    Ok(c) => c,
+                    Err(err) => {
+                        tracing::warn!("Failed to fetch contacts: {err}");
+                        Vec::new()
+                    }
+                };
+                (chats, contacts)
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
-            Ok::<_, ApiError>((status, chats))
+            Ok::<_, ApiError>((status, chats, contacts))
         });
 
         cx.spawn_in(window, async move |this, cx| {
@@ -1081,16 +1164,26 @@ impl AppShell {
             let _ = this.update_in(cx, |shell, window, cx| {
                 shell.loading_chats = false;
                 match res {
-                    Ok(Ok((status, chats))) => {
+                    Ok(Ok((status, chats, contacts))) => {
                         shell.wa_state = status.state;
                         shell.qr_code = status.qr_code;
                         shell.pairing_code = status.pairing_code;
                         if status.state.is_connected() {
-                            tracing::info!("Loaded {} chats", chats.len());
+                            tracing::info!(
+                                "Loaded {} chats and {} contacts",
+                                chats.len(),
+                                contacts.len()
+                            );
                             shell.screen = AppScreen::Workspace;
                             shell.chats = chats;
+                            shell.contacts = contacts;
+                            shell.rebuild_mention_lookup();
                             shell.sort_chats();
                             shell.rebuild_chat_cache();
+                            if !shell.messages.is_empty() {
+                                shell.rebuild_message_cache();
+                                shell.reset_message_scroller(false, cx);
+                            }
                         } else {
                             shell.screen = AppScreen::WhatsAppConnect;
                         }
@@ -1113,17 +1206,32 @@ impl AppShell {
     pub fn fetch_chats(&mut self, cx: &mut Context<Self>) {
         self.loading_chats = true;
         let client = self.client.clone();
-        let rx = run_on_tokio(async move { client.get_chats().await });
+        let rx = run_on_tokio(async move {
+            let (chats_res, contacts_res) = tokio::join!(client.get_chats(), client.get_contacts());
+            (chats_res, contacts_res)
+        });
 
         cx.spawn(async move |this, cx| {
             let res = rx.await;
             let _ = this.update(cx, |shell, cx| {
                 shell.loading_chats = false;
-                if let Ok(Ok(chats)) = res {
-                    tracing::info!("Loaded {} chats", chats.len());
+                if let Ok((Ok(chats), contacts_res)) = res {
+                    if let Ok(contacts) = contacts_res {
+                        shell.contacts = contacts;
+                    }
+                    tracing::info!(
+                        "Loaded {} chats and {} contacts",
+                        chats.len(),
+                        shell.contacts.len()
+                    );
                     shell.chats = chats;
+                    shell.rebuild_mention_lookup();
                     shell.sort_chats();
                     shell.rebuild_chat_cache();
+                    if !shell.messages.is_empty() {
+                        shell.rebuild_message_cache();
+                        shell.reset_message_scroller(false, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -1453,12 +1561,15 @@ impl AppShell {
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| msg.sender_id.clone())
         };
-        let preview = msg
+        let raw_preview = msg
             .text
             .clone()
             .or_else(|| msg.media.as_ref().and_then(|m| m.caption.clone()))
             .or_else(|| msg.r#type.media_badge().map(str::to_string))
             .unwrap_or_else(|| "[Message]".to_string());
+        let preview = replace_mentions_with_names(&raw_preview, |id| {
+            resolve_from_msg_or_map(id, msg.mentions.as_ref(), &self.mention_names)
+        });
 
         self.reply_target = Some(ReplyTarget {
             message_id: msg.id.clone(),
@@ -1913,6 +2024,8 @@ impl AppShell {
         self.client.clear_cookies();
         let _ = StoredSession::clear();
         self.chats.clear();
+        self.contacts.clear();
+        self.mention_names.clear();
         self.chat_rows.clear();
         self.filtered_chat_indices.clear();
         self.chat_item_sizes = Rc::new(Vec::new());
