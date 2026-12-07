@@ -46,6 +46,11 @@ import {
   extractJidPairsFromKey,
   extractJidPairsFromMessage,
 } from "@/server/lib/message-transformer";
+import {
+  attachOfflineBatchDrainer,
+  calculateReconnectDecision,
+  type OfflineBatchDrainerHandle,
+} from "@/server/lib/connection-recovery";
 import type {
   WhatsAppConnectionState,
   Chat,
@@ -57,7 +62,7 @@ import type {
 const logger = createLogger("whatsapp-service");
 
 const AUTH_DIR = path.join(process.cwd(), "data", "whatsapp", "auth");
-const MAX_RECONNECT_RETRIES = 5;
+const WA_VERSION_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const STATUS_BROADCAST_JID = "status@broadcast";
 const BROWSER_IDENTITY: [string, string, string] = [
   "Homelab WhatsApp",
@@ -106,6 +111,12 @@ class WhatsAppService extends EventEmitter {
   private isConnecting = false;
   private isExplicitDisconnect = false;
   private reconnectTimer: NodeJS.Timeout | null = null;
+  private offlineBatchDrainer: OfflineBatchDrainerHandle | null = null;
+  private offlineSyncRefreshTimer: NodeJS.Timeout | null = null;
+  private offlineSyncRefreshCount = 0;
+  private hasActiveSession = false;
+  private cachedWaVersion: [number, number, number] | null = null;
+  private cachedWaVersionAt = 0;
 
   private rawMessages = new Map<string, WAMessage>();
 
@@ -162,8 +173,129 @@ class WhatsAppService extends EventEmitter {
     }
   }
 
+  private clearOfflineSyncRefreshTimer(): void {
+    if (this.offlineSyncRefreshTimer) {
+      clearTimeout(this.offlineSyncRefreshTimer);
+      this.offlineSyncRefreshTimer = null;
+    }
+  }
+
+  private scheduleOfflineSyncRefresh(delta = 1): void {
+    this.offlineSyncRefreshCount += delta;
+    this.clearOfflineSyncRefreshTimer();
+    this.offlineSyncRefreshTimer = setTimeout(() => {
+      this.offlineSyncRefreshTimer = null;
+      const count = this.offlineSyncRefreshCount;
+      this.offlineSyncRefreshCount = 0;
+      if (count > 0) {
+        this.emit("history:synced", { count, syncType: "offline_catchup" });
+      }
+    }, 500);
+    this.offlineSyncRefreshTimer.unref?.();
+  }
+
+  private disposeOfflineBatchDrainer(): void {
+    if (this.offlineBatchDrainer) {
+      this.offlineBatchDrainer.dispose();
+      this.offlineBatchDrainer = null;
+    }
+  }
+
+  private async resolveWaWebVersion(): Promise<[number, number, number]> {
+    const now = Date.now();
+    if (this.cachedWaVersion && now - this.cachedWaVersionAt < WA_VERSION_CACHE_TTL_MS) {
+      return this.cachedWaVersion;
+    }
+
+    const waWebResult = await fetchLatestWaWebVersion({
+      signal: AbortSignal.timeout(5000),
+    });
+    if (waWebResult.isLatest) {
+      this.cachedWaVersion = waWebResult.version;
+      this.cachedWaVersionAt = now;
+      return waWebResult.version;
+    }
+
+    if (this.cachedWaVersion) {
+      logger.warn(
+        { err: waWebResult.error, cachedVersion: this.cachedWaVersion },
+        "Failed to refresh WA Web version, reusing last known-good cached version"
+      );
+      return this.cachedWaVersion;
+    }
+
+    logger.warn(
+      { err: waWebResult.error, fallbackVersion: waWebResult.version },
+      "Failed to fetch latest WA Web version, falling back to Baileys version"
+    );
+    const baileysResult = await fetchLatestBaileysVersion({
+      signal: AbortSignal.timeout(5000),
+    });
+    if (baileysResult.isLatest) {
+      this.cachedWaVersion = baileysResult.version;
+      this.cachedWaVersionAt = now;
+    }
+    return baileysResult.version;
+  }
+
+  private scheduleReconnect(statusCode: number | undefined, hasSession: boolean): void {
+    const decision = calculateReconnectDecision({
+      statusCode,
+      hasSession,
+      attempt: this.reconnectAttempts,
+      isExplicitDisconnect: this.isExplicitDisconnect,
+    });
+
+    if (decision.action === "logged_out") {
+      logger.info("Logged out from WhatsApp");
+      this.clearAuthState();
+      this.msgRetryCounterCache.flushAll?.();
+      this.keyCache.flushAll?.();
+      this.updateState("logged_out");
+      return;
+    }
+
+    if (decision.shouldReconnect) {
+      this.reconnectAttempts++;
+      logger.info(
+        {
+          attempt: this.reconnectAttempts,
+          delay: decision.delayMs,
+          statusCode,
+          hasSession,
+          reason: decision.reason,
+        },
+        "Reconnecting to WhatsApp"
+      );
+      this.updateState("reconnecting");
+
+      this.clearReconnectTimer();
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null;
+        this.connect(true).catch((err) => {
+          logger.error(err, "Reconnect attempt failed");
+        });
+      }, decision.delayMs);
+      this.reconnectTimer.unref?.();
+      return;
+    }
+
+    logger.error(
+      { statusCode, hasSession, reason: decision.reason },
+      "Stopped reconnecting to WhatsApp"
+    );
+    this.updateState(
+      decision.action === "stop" ? "disconnected" : "error",
+      undefined,
+      decision.action === "max_retries"
+        ? "Max reconnect attempts reached"
+        : `Disconnected (${decision.reason})`
+    );
+  }
+
   private async cleanupSocket(): Promise<void> {
     this.clearReconnectTimer();
+    this.disposeOfflineBatchDrainer();
     if (this.socket) {
       const sock = this.socket;
       this.socket = null;
@@ -222,21 +354,28 @@ class WhatsAppService extends EventEmitter {
 
     try {
       const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+      this.hasActiveSession = Boolean(state.creds?.me?.id);
       if (state.creds?.me) {
         store.setUserJid(state.creds.me.id, state.creds.me.lid);
       }
-      const waWebResult = await fetchLatestWaWebVersion();
-      let version = waWebResult.version;
-      if (!waWebResult.isLatest) {
+
+      // Fast DNS check so prolonged internet outages don't spin up dead sockets
+      // or overwrite the cached WA Web version with a stale fallback
+      try {
+        await dns.promises.lookup("web.whatsapp.com");
+      } catch (dnsErr) {
+        this.isConnecting = false;
         logger.warn(
-          { err: waWebResult.error, fallbackVersion: version },
-          "Failed to fetch latest WA Web version, falling back to Baileys version"
+          { err: dnsErr, hasSession: this.hasActiveSession },
+          "WhatsApp host unreachable (offline), scheduling reconnect"
         );
-        const baileysResult = await fetchLatestBaileysVersion();
-        version = baileysResult.version;
+        this.scheduleReconnect(DisconnectReason.timedOut, this.hasActiveSession);
+        return;
       }
 
-      logger.info({ version }, "Connecting to WhatsApp");
+      const version = await this.resolveWaWebVersion();
+
+      logger.info({ version, hasSession: this.hasActiveSession }, "Connecting to WhatsApp");
 
       const sock = makeWASocket({
         version,
@@ -317,6 +456,20 @@ class WhatsAppService extends EventEmitter {
 
       this.socket = sock;
 
+      // Drain all offline_batch pages until CB:ib,,offline arrives (Baileys #2954 / PR #2926)
+      this.disposeOfflineBatchDrainer();
+      this.offlineBatchDrainer = attachOfflineBatchDrainer({
+        ws: sock.ws,
+        sendNode: sock.sendNode,
+        isSocketCurrent: () => this.socket === sock,
+        logger,
+        onOfflineSyncComplete: ({ totalOfflineStanzas }) => {
+          if (totalOfflineStanzas > 0) {
+            this.scheduleOfflineSyncRefresh(totalOfflineStanzas);
+          }
+        },
+      });
+
       // ─── Connection Updates ──────────────────────────────
       sock.ev.on("connection.update", (update: Partial<ConnectionState>) => {
         this.handleConnectionUpdate(update);
@@ -330,6 +483,7 @@ class WhatsAppService extends EventEmitter {
           logger.error(err, "Failed to save credentials");
         }
         if (sock.user) {
+          this.hasActiveSession = true;
           store.setUserJid(sock.user.id, sock.user.lid);
         }
       });
@@ -405,6 +559,10 @@ class WhatsAppService extends EventEmitter {
     } catch (error) {
       this.isConnecting = false;
       logger.error(error, "Failed to connect to WhatsApp");
+      if (!this.isExplicitDisconnect && (isRetry || this.hasActiveSession)) {
+        this.scheduleReconnect(DisconnectReason.timedOut, this.hasActiveSession);
+        return;
+      }
       this.updateState("error", undefined, (error as Error).message);
       throw error;
     }
@@ -1237,12 +1395,17 @@ class WhatsAppService extends EventEmitter {
   // ─── Private Event Handlers ─────────────────────────────────
 
   private handleConnectionUpdate(update: Partial<ConnectionState>): void {
-    const { connection, lastDisconnect, qr } = update;
+    const { connection, lastDisconnect, qr, receivedPendingNotifications } = update;
 
     if (qr) {
       this.currentQrCode = qr;
       this.updateState("qr", qr);
       logger.info("QR code generated");
+    }
+
+    if (receivedPendingNotifications) {
+      logger.info("Received all pending offline notifications from WhatsApp");
+      this.scheduleOfflineSyncRefresh(1);
     }
 
     if (connection === "open") {
@@ -1255,6 +1418,7 @@ class WhatsAppService extends EventEmitter {
       this.updateState("connected");
 
       if (this.socket?.user) {
+        this.hasActiveSession = true;
         store.setUserJid(this.socket.user.id, this.socket.user.lid);
       }
 
@@ -1280,6 +1444,7 @@ class WhatsAppService extends EventEmitter {
       this.currentQrCode = null;
       this.currentPairingCode = null;
       this.clearReconnectTimer();
+      this.disposeOfflineBatchDrainer();
 
       // Clean up the closed socket to detach listeners and prevent zombie socket
       const oldSocket = this.socket;
@@ -1314,44 +1479,10 @@ class WhatsAppService extends EventEmitter {
       }
 
       const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
-      logger.info({ statusCode, err: lastDisconnect?.error }, "WhatsApp connection closed");
+      const hasSession = Boolean(oldSocket?.authState?.creds?.me?.id) || this.hasActiveSession;
+      logger.info({ statusCode, hasSession, err: lastDisconnect?.error }, "WhatsApp connection closed");
 
-      if (statusCode === DisconnectReason.loggedOut) {
-        logger.info("Logged out from WhatsApp");
-        this.clearAuthState();
-        this.msgRetryCounterCache.flushAll?.();
-        this.keyCache.flushAll?.();
-        this.updateState("logged_out");
-        // Chat history is kept persistent — only auth state is cleared
-        return;
-      }
-
-      const isRestartRequired = statusCode === DisconnectReason.restartRequired;
-      const isUnregistered = oldSocket?.authState?.creds?.registered === false;
-      const maxRetries = isUnregistered ? 20 : MAX_RECONNECT_RETRIES;
-
-      if (this.reconnectAttempts < maxRetries) {
-        this.reconnectAttempts++;
-        const delay = isRestartRequired || isUnregistered
-          ? 1500
-          : Math.min(1000 * Math.pow(2, this.reconnectAttempts), 30000);
-
-        logger.info(
-          { attempt: this.reconnectAttempts, delay, statusCode, isUnregistered },
-          "Reconnecting to WhatsApp"
-        );
-        this.updateState("reconnecting");
-
-        this.reconnectTimer = setTimeout(() => {
-          this.reconnectTimer = null;
-          this.connect(true).catch((err) => {
-            logger.error(err, "Reconnect attempt failed");
-          });
-        }, delay);
-      } else {
-        logger.error("Max reconnect attempts reached");
-        this.updateState("error", undefined, "Max reconnect attempts reached");
-      }
+      this.scheduleReconnect(statusCode, hasSession);
     }
   }
 
@@ -1429,9 +1560,14 @@ class WhatsAppService extends EventEmitter {
       }
 
       const collections = ["regular_low", "regular_high"] as const;
-      const prevVersions = await sock.authState.keys
-        .get("app-state-sync-version", [...collections])
-        .catch(() => ({} as Record<string, unknown>));
+      let prevVersions: Record<string, unknown> = {};
+      try {
+        prevVersions = await sock.authState.keys.get("app-state-sync-version", [
+          ...collections,
+        ]);
+      } catch {
+        prevVersions = {};
+      }
 
       const tracker = {
         pinnedIds: new Set<string>(),
@@ -1473,13 +1609,15 @@ class WhatsAppService extends EventEmitter {
               "App state snapshot sync failed for collection"
             );
             if (prevVersions[col]) {
-              await sock.authState.keys
-                .set({
+              try {
+                await sock.authState.keys.set({
                   "app-state-sync-version": {
                     [col]: prevVersions[col] as never,
                   },
-                })
-                .catch(() => {});
+                });
+              } catch {
+                // ignore restore error
+              }
             }
           }
         }
@@ -1751,8 +1889,21 @@ class WhatsAppService extends EventEmitter {
       }
 
       // ─── Regular chat messages ───
+      // Offline catch-up messages arrive from Baileys with type === "append".
+      // Check DB existence so caught-up incoming messages update unread counts and UI
+      // without double-counting replays or spamming desktop notifications.
+      const isOfflineAppend = type === "append" && !message.fromMe;
+      const existingBeforeAdd = isOfflineAppend
+        ? await store.getMessage(message.chatId, message.id)
+        : undefined;
+      const isNewOfflineIncoming = isOfflineAppend && !existingBeforeAdd;
+
       await store.addMessage(message);
-      await store.updateChatLastMessage(message.chatId, message, type === "notify");
+      await store.updateChatLastMessage(
+        message.chatId,
+        message,
+        type === "notify" || isNewOfflineIncoming
+      );
 
       // Preemptively cache sticker media so it survives restarts
       if (message.type === "sticker") {
@@ -1761,13 +1912,18 @@ class WhatsAppService extends EventEmitter {
         });
       }
 
-      // Only emit realtime events for new incoming messages
       if (type === "notify") {
         this.emit("message:received", { message });
         const chat = store.getChat(message.chatId);
         if (chat) {
           this.emit("chat:updated", { chat });
         }
+      } else if (isNewOfflineIncoming) {
+        const chat = store.getChat(message.chatId);
+        if (chat) {
+          this.emit("chat:updated", { chat });
+        }
+        this.scheduleOfflineSyncRefresh(1);
       }
     }
   }
@@ -2311,6 +2467,7 @@ class WhatsAppService extends EventEmitter {
   }
 
   private clearAuthState(): void {
+    this.hasActiveSession = false;
     try {
       if (fs.existsSync(AUTH_DIR)) {
         fs.rmSync(AUTH_DIR, { recursive: true, force: true });
