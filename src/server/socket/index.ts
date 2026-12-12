@@ -94,6 +94,12 @@ export function initSocketServer(
       whatsappService.markChatRead(chatId);
     });
 
+    socket.on("presence:subscribe", (data: { chatId?: string }) => {
+      if (data?.chatId && whatsappService.isConnected()) {
+        whatsappService.subscribePresence(data.chatId).catch(() => {});
+      }
+    });
+
     socket.on("disconnect", (reason) => {
       logger.info({ socketId: socket.id, reason }, "Client disconnected");
     });

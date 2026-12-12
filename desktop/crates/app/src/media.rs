@@ -116,3 +116,38 @@ pub fn open_path_in_windows(path: &Path) -> std::io::Result<()> {
         .spawn()?;
     Ok(())
 }
+
+pub fn is_image_file_path(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
+    )
+}
+
+pub fn save_clipboard_image_temp(
+    id: u64,
+    format: gpui_kit::ImageFormat,
+    bytes: &[u8],
+) -> std::io::Result<PathBuf> {
+    let base = media_cache_dir().unwrap_or_else(std::env::temp_dir);
+    let staged_dir = base.join("staged");
+    fs::create_dir_all(&staged_dir)?;
+    let ext = match format {
+        gpui_kit::ImageFormat::Png => "png",
+        gpui_kit::ImageFormat::Jpeg => "jpg",
+        gpui_kit::ImageFormat::Webp => "webp",
+        gpui_kit::ImageFormat::Gif => "gif",
+        gpui_kit::ImageFormat::Svg => "svg",
+        gpui_kit::ImageFormat::Bmp => "bmp",
+        gpui_kit::ImageFormat::Tiff => "tiff",
+        gpui_kit::ImageFormat::Ico => "ico",
+        _ => "png",
+    };
+    let file_name = format!("clipboard-{id}.{ext}");
+    let path = staged_dir.join(file_name);
+    fs::write(&path, bytes)?;
+    Ok(path)
+}

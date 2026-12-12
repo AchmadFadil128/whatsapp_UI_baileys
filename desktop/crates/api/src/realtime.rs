@@ -36,6 +36,7 @@ pub enum RealtimeCommand {
     TypingStart(String),
     TypingStop(String),
     MarkRead(String),
+    SubscribePresence(String),
     Shutdown,
 }
 
@@ -115,6 +116,12 @@ fn encode_command_frame(cmd: &RealtimeCommand) -> Option<String> {
         RealtimeCommand::MarkRead(chat_id) => serde_json::to_string(&("message:read", chat_id))
             .ok()
             .map(|s| format!("42{s}")),
+        RealtimeCommand::SubscribePresence(chat_id) => serde_json::to_string(&(
+            "presence:subscribe",
+            serde_json::json!({ "chatId": chat_id }),
+        ))
+        .ok()
+        .map(|s| format!("42{s}")),
         RealtimeCommand::Shutdown => None,
     }
 }

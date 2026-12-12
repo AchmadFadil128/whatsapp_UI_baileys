@@ -1,5 +1,7 @@
 #define MyAppName "WhatsApp HL"
-#define MyAppVersion "0.1.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "0.1.1"
+#endif
 #define MyAppPublisher "Achmad128"
 #define MyAppExeName "WhatsApp-HL.exe"
 #define MyAppUserModelID "Achmad128.WhatsAppHL"

@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogClose, DialogFooter};
-use gpui_kit::component::input::Input;
+use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::message_scroller::MessageScroller;
 use gpui_kit::component::progress::Progress;
@@ -17,7 +17,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use whatsapp_api::{MessageType, replace_mentions_with_names, to_safe_href};
+use whatsapp_api::{ComposerFormat, MessageType, replace_mentions_with_names, to_safe_href};
 
 use crate::media::{MediaEntry, open_path_in_windows};
 use crate::shell::{
@@ -71,12 +71,6 @@ fn render_top_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
         Tag::secondary().small().outline().child("Reconnecting…")
     };
 
-    let presence_label = if shell.config.presence_available {
-        "Online"
-    } else {
-        "Invisible"
-    };
-
     div()
         .h(px(48.))
         .px_4()
@@ -100,16 +94,6 @@ fn render_top_bar(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(
-                    Button::new("toggle-presence")
-                        .ghost()
-                        .small()
-                        .label(presence_label)
-                        .tooltip("Toggle WhatsApp Online/Invisible presence")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_presence(window, cx);
-                        })),
-                )
                 .child(
                     Button::new("sync-contacts")
                         .ghost()
@@ -1187,11 +1171,10 @@ fn render_conversation(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEleme
     let is_pinned = chat.is_pinned.unwrap_or(false);
     let is_muted = chat.is_muted.unwrap_or(false);
     let is_archived = chat.is_archived.unwrap_or(false);
-    let is_typing = shell
+    let typing_label = shell
         .typing_by_chat
         .get(&chat.id)
-        .copied()
-        .unwrap_or(false);
+        .map(|t| t.label.clone());
 
     let message_rows = Rc::clone(&shell.message_rows);
     let shell_entity = cx.entity();
@@ -1221,12 +1204,12 @@ fn render_conversation(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEleme
                         .flex()
                         .flex_col()
                         .child(div().font_semibold().truncate().child(chat_name))
-                        .when(is_typing, |this| {
+                        .when_some(typing_label, |this, label| {
                             this.child(
                                 div()
                                     .text_xs()
                                     .text_color(cx.theme().primary)
-                                    .child("typing…"),
+                                    .child(label),
                             )
                         }),
                 )
@@ -1506,41 +1489,306 @@ fn render_conversation(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEleme
                     ),
             )
         })
-        .child(
+        .when(!shell.staged_attachments.is_empty(), |this| {
+            let count = shell.staged_attachments.len();
+            this.child(
+                div()
+                    .px_4()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().secondary)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .font_semibold()
+                                    .text_color(cx.theme().foreground)
+                                    .child(format!(
+                                        "{count} attachment{} staged (caption applies to first item)",
+                                        if count == 1 { "" } else { "s" }
+                                    )),
+                            )
+                            .when(count > 1, |row| {
+                                row.child(
+                                    Button::new("clear-staged-attachments")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Clear all")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.clear_staged_attachments(cx);
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("staged-attachments-strip")
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .overflow_x_scrollbar()
+                            .children(shell.staged_attachments.iter().map(|att| {
+                                let att_id = att.id;
+                                div()
+                                    .id(SharedString::from(format!("staged-att-{}", att.id)))
+                                    .relative()
+                                    .p_1p5()
+                                    .rounded(cx.theme().radius)
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .bg(cx.theme().background)
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .when(att.is_image, |card| {
+                                        card.child(
+                                            img(att.path.clone())
+                                                .w(px(52.))
+                                                .h(px(52.))
+                                                .rounded(px(6.))
+                                                .object_fit(ObjectFit::Cover),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .max_w(px(140.))
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_medium()
+                                                    .truncate()
+                                                    .child(att.file_name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(att.size_label.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "remove-staged-{}",
+                                            att.id
+                                        )))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Close)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.remove_staged_attachment(att_id, cx);
+                                        })),
+                                    )
+                            })),
+                    ),
+            )
+        })
+        .when(!shell.composer_preview_markdown.is_empty(), |this| {
+            let preview_md = shell.composer_preview_markdown.clone();
+            this.child(
+                div()
+                    .px_4()
+                    .py_1p5()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().secondary)
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(cx.theme().primary)
+                            .child("Preview:"),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().text_xs().child(
+                            TextView::markdown("composer-format-preview", preview_md)
+                                .markdown_extensions(wa_markdown_extensions())
+                                .selectable(false),
+                        ),
+                    ),
+            )
+        })
+        .child({
+            let shell_for_paste = cx.entity();
+            let send_disabled = shell.sending_message || shell.active_upload.is_some();
             div()
                 .p_3()
+                .pt_2()
                 .border_t_1()
                 .border_color(cx.theme().border)
                 .bg(cx.theme().group_box)
                 .flex()
-                .items_center()
+                .flex_col()
                 .gap_2()
                 .child(
-                    Button::new("attach-media")
-                        .outline()
-                        .icon(IconName::Plus)
-                        .tooltip("Attach image, video, audio, or document")
-                        .disabled(shell.active_upload.is_some())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.pick_and_send_media(window, cx);
-                        })),
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(
+                            Button::new("fmt-bold")
+                                .outline()
+                                .xsmall()
+                                .label("B")
+                                .tooltip("Bold (Ctrl+B)")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.apply_composer_format(ComposerFormat::Bold, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("fmt-italic")
+                                .outline()
+                                .xsmall()
+                                .label("I")
+                                .tooltip("Italic (Ctrl+I)")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.apply_composer_format(ComposerFormat::Italic, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("fmt-strike")
+                                .outline()
+                                .xsmall()
+                                .label("S")
+                                .tooltip("Strikethrough (Ctrl+Shift+X)")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.apply_composer_format(ComposerFormat::Strike, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("fmt-code")
+                                .outline()
+                                .xsmall()
+                                .label("<>")
+                                .tooltip("Inline Code (Ctrl+E)")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.apply_composer_format(ComposerFormat::InlineCode, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("fmt-codeblock")
+                                .outline()
+                                .xsmall()
+                                .label("Code")
+                                .tooltip("Code Block")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.apply_composer_format(ComposerFormat::CodeBlock, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("fmt-quote")
+                                .outline()
+                                .xsmall()
+                                .label("Quote")
+                                .tooltip("Quote")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.apply_composer_format(ComposerFormat::Quote, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("fmt-bullet")
+                                .outline()
+                                .xsmall()
+                                .label("• List")
+                                .tooltip("Bulleted List")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.apply_composer_format(ComposerFormat::BulletList, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("fmt-numbered")
+                                .outline()
+                                .xsmall()
+                                .label("1. List")
+                                .tooltip("Numbered List")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.apply_composer_format(ComposerFormat::NumberedList, window, cx);
+                                })),
+                        ),
                 )
-                .child(div().flex_1().child(Input::new(&shell.composer_input)))
                 .child(
-                    Button::new("send-message")
-                        .primary()
-                        .label(if shell.sending_message {
-                            "Sending…"
-                        } else {
-                            "Send"
-                        })
-                        .loading(shell.sending_message)
-                        .disabled(shell.sending_message)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.send_current_message(window, cx);
-                        })),
-                ),
-        )
+                    div()
+                        .flex()
+                        .items_end()
+                        .gap_2()
+                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                            if ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform {
+                                let key = ev.keystroke.key.as_str();
+                                if key.eq_ignore_ascii_case("b") && !ev.keystroke.modifiers.shift {
+                                    this.apply_composer_format(ComposerFormat::Bold, window, cx);
+                                    cx.stop_propagation();
+                                } else if key.eq_ignore_ascii_case("i")
+                                    && !ev.keystroke.modifiers.shift
+                                {
+                                    this.apply_composer_format(ComposerFormat::Italic, window, cx);
+                                    cx.stop_propagation();
+                                } else if key.eq_ignore_ascii_case("x")
+                                    && ev.keystroke.modifiers.shift
+                                {
+                                    this.apply_composer_format(ComposerFormat::Strike, window, cx);
+                                    cx.stop_propagation();
+                                } else if key.eq_ignore_ascii_case("e")
+                                    && !ev.keystroke.modifiers.shift
+                                {
+                                    this.apply_composer_format(
+                                        ComposerFormat::InlineCode,
+                                        window,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                }
+                            }
+                        }))
+                        .child(
+                            Button::new("attach-media")
+                                .outline()
+                                .icon(IconName::Plus)
+                                .tooltip("Stage files or photos (or Ctrl+V to paste image)")
+                                .disabled(shell.active_upload.is_some())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.pick_files_to_stage(window, cx);
+                                })),
+                        )
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Textarea::new(&shell.composer_input).on_paste(
+                                    move |item, window, cx| {
+                                        shell_for_paste.update(cx, |shell, cx| {
+                                            shell.stage_clipboard_item(item, window, cx)
+                                        })
+                                    },
+                                ),
+                            ),
+                        )
+                        .child(
+                            Button::new("send-message")
+                                .primary()
+                                .label(if shell.sending_message || shell.active_upload.is_some() {
+                                    "Sending…"
+                                } else {
+                                    "Send"
+                                })
+                                .loading(send_disabled)
+                                .disabled(send_disabled)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.send_current_message(window, cx);
+                                })),
+                        ),
+                )
+        })
         .into_any_element()
 }
 

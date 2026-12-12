@@ -11,8 +11,8 @@ use thiserror::Error;
 
 use crate::config::normalize_server_url;
 use crate::models::{
-    ApiResponse, Chat, Contact, DownloadedMedia, Message, PairingCodeData, SendMessageRequest,
-    SyncContactsResult, WhatsAppStatusData,
+    ApiResponse, Chat, Contact, DownloadedMedia, Message, SendMessageRequest, SyncContactsResult,
+    WhatsAppStatusData,
 };
 
 #[derive(Debug, Error)]
@@ -315,22 +315,6 @@ impl ApiClient {
             .await
     }
 
-    pub async fn connect_whatsapp(&self) -> Result<(), ApiError> {
-        self.send_api_ack(self.http.post(self.endpoint("/api/whatsapp/connect")))
-            .await
-    }
-
-    pub async fn request_pairing_code(&self, phone_number: &str) -> Result<String, ApiError> {
-        let data: PairingCodeData = self
-            .send_api_json(
-                self.http
-                    .post(self.endpoint("/api/whatsapp/pair"))
-                    .json(&json!({ "phoneNumber": phone_number.trim() })),
-            )
-            .await?;
-        Ok(data.code)
-    }
-
     pub async fn get_chats(&self) -> Result<Vec<Chat>, ApiError> {
         self.send_api_json(self.http.get(self.endpoint("/api/chats")))
             .await
@@ -527,12 +511,26 @@ impl ApiClient {
         caption: Option<String>,
         reply_to_message_id: Option<String>,
         upload_id: Option<String>,
+        progress_tx: Option<tokio::sync::mpsc::UnboundedSender<(f32, String)>>,
     ) -> Result<Message, ApiError> {
+        const CHUNK_SIZE_BYTES: usize = 2 * 1024 * 1024; // 2 MB chunks
+        const MAX_UPLOAD_BYTES: u64 = 500 * 1024 * 1024; // 500 MB max
+
         let path_owned = file_path.to_path_buf();
-        let bytes = tokio::task::spawn_blocking(move || std::fs::read(&path_owned))
+        let meta = tokio::task::spawn_blocking(move || std::fs::metadata(&path_owned))
             .await
-            .map_err(|err| ApiError::Api(format!("Failed to read file: {err}")))?
-            .map_err(|err| ApiError::Api(format!("Failed to read file: {err}")))?;
+            .map_err(|err| ApiError::Api(format!("Failed to stat file: {err}")))?
+            .map_err(|err| ApiError::Api(format!("Failed to stat file: {err}")))?;
+
+        let file_size = meta.len();
+        if file_size == 0 {
+            return Err(ApiError::Api("File is empty (0 bytes).".to_string()));
+        }
+        if file_size > MAX_UPLOAD_BYTES {
+            return Err(ApiError::Api(
+                "File size exceeds 500 MB upload limit.".to_string(),
+            ));
+        }
 
         let file_name = file_path
             .file_name()
@@ -541,31 +539,127 @@ impl ApiClient {
             .to_string();
         let mime = guess_mime_from_path(file_path);
 
-        let file_part = Part::bytes(bytes)
-            .file_name(file_name)
-            .mime_str(mime)
-            .map_err(|err| ApiError::Api(format!("Invalid MIME type: {err}")))?;
+        if file_size <= CHUNK_SIZE_BYTES as u64 {
+            if let Some(tx) = &progress_tx {
+                let _ = tx.send((20.0, "Uploading file to server…".to_string()));
+            }
+            let path_for_read = file_path.to_path_buf();
+            let bytes = tokio::task::spawn_blocking(move || std::fs::read(&path_for_read))
+                .await
+                .map_err(|err| ApiError::Api(format!("Failed to read file: {err}")))?
+                .map_err(|err| ApiError::Api(format!("Failed to read file: {err}")))?;
 
-        let mut form = Form::new()
-            .text("chatId", chat_id.to_string())
-            .part("file", file_part);
+            let file_part = Part::bytes(bytes)
+                .file_name(file_name)
+                .mime_str(mime)
+                .map_err(|err| ApiError::Api(format!("Invalid MIME type: {err}")))?;
+
+            let mut form = Form::new()
+                .text("chatId", chat_id.to_string())
+                .part("file", file_part);
+            if let Some(cap) = caption.filter(|s| !s.trim().is_empty()) {
+                form = form.text("caption", cap);
+            }
+            if let Some(reply_id) = reply_to_message_id {
+                form = form.text("replyToMessageId", reply_id);
+            }
+            if let Some(uid) = upload_id {
+                form = form.text("uploadId", uid);
+            }
+
+            let builder = self
+                .http
+                .post(self.endpoint("/api/messages/media"))
+                .timeout(Duration::from_secs(180))
+                .multipart(form);
+
+            return self.send_api_json(builder).await;
+        }
+
+        // Chunked upload for files > 2 MB
+        let effective_upload_id = upload_id
+            .filter(|id| !id.trim().is_empty() && id.len() >= 8)
+            .unwrap_or_else(|| {
+                let millis = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                format!("up-{millis}")
+            });
+        let total_chunks = ((file_size + CHUNK_SIZE_BYTES as u64 - 1) / CHUNK_SIZE_BYTES as u64) as usize;
+
+        for chunk_index in 0..total_chunks {
+            let offset = (chunk_index as u64) * (CHUNK_SIZE_BYTES as u64);
+            let to_read = ((file_size - offset).min(CHUNK_SIZE_BYTES as u64)) as usize;
+            let path_for_chunk = file_path.to_path_buf();
+
+            let chunk_bytes = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+                use std::io::{Read, Seek, SeekFrom};
+                let mut f = std::fs::File::open(&path_for_chunk)?;
+                f.seek(SeekFrom::Start(offset))?;
+                let mut buf = vec![0u8; to_read];
+                f.read_exact(&mut buf)?;
+                Ok(buf)
+            })
+            .await
+            .map_err(|err| ApiError::Api(format!("Failed to read file chunk: {err}")))?
+            .map_err(|err| ApiError::Api(format!("Failed to read file chunk: {err}")))?;
+
+            let req = self
+                .http
+                .post(self.endpoint("/api/messages/media/chunk"))
+                .timeout(Duration::from_secs(120))
+                .header(CONTENT_TYPE, "application/octet-stream")
+                .header("X-Upload-Id", &effective_upload_id)
+                .header("X-Chunk-Index", chunk_index.to_string())
+                .header("X-Total-Chunks", total_chunks.to_string())
+                .body(chunk_bytes);
+
+            if let Err(err) = self.send_api_ack(req).await {
+                // Best-effort cleanup of abandoned server chunks
+                let cleanup_url = format!(
+                    "{}/api/messages/media/chunk?uploadId={}",
+                    self.base_url(),
+                    urlencoding::encode(&effective_upload_id)
+                );
+                let _ = self.send_api_ack(self.http.delete(cleanup_url)).await;
+                return Err(err);
+            }
+
+            if let Some(tx) = &progress_tx {
+                let pct = (((chunk_index + 1) as f32 / total_chunks as f32) * 90.0).min(90.0);
+                let _ = tx.send((
+                    pct,
+                    format!("Uploading chunk {}/{}…", chunk_index + 1, total_chunks),
+                ));
+            }
+        }
+
+        if let Some(tx) = &progress_tx {
+            let _ = tx.send((94.0, "Assembling & sending to WhatsApp…".to_string()));
+        }
+
+        let mut complete_body = json!({
+            "uploadId": effective_upload_id,
+            "chatId": chat_id,
+            "fileName": file_name,
+            "mimetype": mime,
+            "totalChunks": total_chunks,
+        });
         if let Some(cap) = caption.filter(|s| !s.trim().is_empty()) {
-            form = form.text("caption", cap);
+            complete_body["caption"] = Value::String(cap);
         }
         if let Some(reply_id) = reply_to_message_id {
-            form = form.text("replyToMessageId", reply_id);
-        }
-        if let Some(uid) = upload_id {
-            form = form.text("uploadId", uid);
+            complete_body["replyToMessageId"] = Value::String(reply_id);
         }
 
-        let builder = self
+        let complete_req = self
             .http
-            .post(self.endpoint("/api/messages/media"))
-            .timeout(Duration::from_secs(180))
-            .multipart(form);
+            .post(self.endpoint("/api/messages/media/complete"))
+            .timeout(Duration::from_secs(300))
+            .json(&complete_body);
 
-        self.send_api_json(builder).await
+        self.send_api_json(complete_req).await
     }
 }
 

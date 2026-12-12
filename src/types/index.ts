@@ -152,6 +152,7 @@ export interface ChatUpdateEvent {
 export interface TypingEvent {
   chatId: string;
   senderId: string;
+  senderName?: string;
   isTyping: boolean;
 }
 
@@ -172,6 +173,7 @@ export interface ClientToServerEvents {
   "typing:start": (chatId: string) => void;
   "typing:stop": (chatId: string) => void;
   "message:read": (chatId: string) => void;
+  "presence:subscribe": (data: { chatId: string }) => void;
 }
 
 // ─── API Response Types ───────────────────────────────────────────

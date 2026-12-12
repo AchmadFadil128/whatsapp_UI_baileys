@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use chrono::{DateTime, Local};
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::component::{
     ActiveTheme as _, Theme, ThemeMode, VirtualListScrollHandle, WindowExt,
@@ -13,16 +13,18 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use tokio::sync::mpsc;
 use whatsapp_api::{
-    ApiClient, ApiError, AppConfig, Chat, Contact, MediaUploadStage, Message, MessageType,
-    RealtimeCommand, RealtimeEvent, SignInOutcome, StoredSession, WhatsAppConnectionState,
-    build_mention_lookup, format_message_plain_for_copy, format_message_to_markdown,
-    normalize_server_url, replace_mentions_with_names, spawn_realtime_client,
+    ApiClient, ApiError, AppConfig, Chat, ComposerFormat, Contact, MediaUploadStage, Message,
+    MessageType, RealtimeCommand, RealtimeEvent, SignInOutcome, StoredSession,
+    WhatsAppConnectionState, apply_composer_format, build_mention_lookup,
+    format_message_plain_for_copy, format_message_to_markdown, has_whatsapp_formatting,
+    is_regular_chat_id, normalize_server_url, replace_mentions_with_names, should_notify_message,
+    spawn_realtime_client,
 };
 
 use crate::TogglePrivacyBlur;
 use crate::media::{
-    MediaEntry, find_existing_cached_media, format_file_size, open_path_in_windows,
-    save_media_to_cache,
+    MediaEntry, find_existing_cached_media, format_file_size, is_image_file_path,
+    open_path_in_windows, save_clipboard_image_temp, save_media_to_cache,
 };
 use crate::notify;
 use crate::runtime::{run_on_tokio, tokio_runtime};
@@ -46,6 +48,22 @@ pub struct ReplyTarget {
     pub message_id: String,
     pub sender_name: SharedString,
     pub preview: SharedString,
+}
+
+#[derive(Clone, Debug)]
+pub struct StagedAttachment {
+    pub id: u64,
+    pub path: PathBuf,
+    pub file_name: SharedString,
+    pub size_label: SharedString,
+    pub is_image: bool,
+    pub is_temp: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct TypingIndicator {
+    pub label: SharedString,
+    pub generation: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -96,7 +114,7 @@ pub enum AppScreen {
     CheckingSession,
     Login,
     TwoFactor,
-    WhatsAppConnect,
+    WhatsAppUnavailable,
     Workspace,
 }
 
@@ -109,10 +127,10 @@ pub struct AppShell {
     pub email_input: Entity<InputState>,
     pub password_input: Entity<InputState>,
     pub totp_input: Entity<InputState>,
-    pub phone_input: Entity<InputState>,
     pub chat_search_input: Entity<InputState>,
     pub message_search_input: Entity<InputState>,
-    pub composer_input: Entity<InputState>,
+    pub composer_input: Entity<TextareaState>,
+    pub composer_preview_markdown: SharedString,
 
     pub auth_loading: bool,
     pub auth_error: Option<String>,
@@ -120,10 +138,7 @@ pub struct AppShell {
 
     pub wa_state: WhatsAppConnectionState,
     pub socket_connected: bool,
-    pub qr_code: Option<String>,
-    pub pairing_code: Option<String>,
-    pub connect_loading: bool,
-    pub connect_error: Option<String>,
+    pub status_error: Option<String>,
 
     pub chats: Vec<Chat>,
     pub contacts: Vec<Contact>,
@@ -140,6 +155,7 @@ pub struct AppShell {
     pub message_scroller: Entity<MessageScrollerState>,
 
     pub reply_target: Option<ReplyTarget>,
+    pub staged_attachments: Vec<StagedAttachment>,
     pub active_upload: Option<ActiveUpload>,
     pub media_cache: HashMap<String, MediaEntry>,
 
@@ -152,9 +168,12 @@ pub struct AppShell {
     pub sending_message: bool,
     pub has_more_messages: bool,
     pub syncing_contacts: bool,
-    pub typing_by_chat: HashMap<String, bool>,
+    pub typing_by_chat: HashMap<String, TypingIndicator>,
     pub search_query: String,
 
+    typing_gen_counter: u64,
+    outgoing_typing_chat: Option<String>,
+    outgoing_typing_gen: u64,
     realtime_tx: Option<mpsc::UnboundedSender<RealtimeCommand>>,
     _realtime_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -361,15 +380,17 @@ impl AppShell {
         });
         let totp_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("6-digit code"));
-        let phone_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("628123456789 (country code, no +)")
-        });
         let chat_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search chats…"));
         let message_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search messages…"));
-        let composer_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Type a message…"));
+        let composer_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 5)
+                .soft_wrap(true)
+                .submit_on_enter(true)
+                .placeholder("Type a message…")
+        });
 
         let message_scroller =
             cx.new(|cx| MessageScrollerState::new(0, cx).with_uniform_item_height(px(72.)));
@@ -401,10 +422,21 @@ impl AppShell {
         subscriptions.push(cx.subscribe_in(
             &composer_input,
             window,
-            |this, _, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+            |this, state, event, window, cx| match event {
+                InputEvent::PressEnter { shift: false, .. } => {
                     this.send_current_message(window, cx);
                 }
+                InputEvent::Change => {
+                    let text = state.read(cx).value().to_string();
+                    this.update_composer_preview(&text);
+                    if text.trim().is_empty() {
+                        this.stop_outgoing_typing();
+                    } else {
+                        this.notify_typing(window, cx);
+                    }
+                    cx.notify();
+                }
+                _ => {}
             },
         ));
 
@@ -442,19 +474,16 @@ impl AppShell {
             email_input,
             password_input,
             totp_input,
-            phone_input,
             chat_search_input,
             message_search_input,
             composer_input,
+            composer_preview_markdown: SharedString::default(),
             auth_loading: false,
             auth_error: None,
             use_backup_code: false,
             wa_state: WhatsAppConnectionState::Disconnected,
             socket_connected: false,
-            qr_code: None,
-            pairing_code: None,
-            connect_loading: false,
-            connect_error: None,
+            status_error: None,
             chats: Vec::new(),
             contacts: Vec::new(),
             mention_names: HashMap::new(),
@@ -468,6 +497,7 @@ impl AppShell {
             message_rows: Rc::new(Vec::new()),
             message_scroller,
             reply_target: None,
+            staged_attachments: Vec::new(),
             active_upload: None,
             media_cache: HashMap::new(),
             message_search_open: false,
@@ -480,6 +510,9 @@ impl AppShell {
             syncing_contacts: false,
             typing_by_chat: HashMap::new(),
             search_query: String::new(),
+            typing_gen_counter: 0,
+            outgoing_typing_chat: None,
+            outgoing_typing_gen: 0,
             realtime_tx: None,
             _realtime_task: None,
             _subscriptions: subscriptions,
@@ -603,35 +636,85 @@ impl AppShell {
         cx.notify();
     }
 
-    pub fn toggle_presence(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next = !self.config.presence_available;
-        self.config.presence_available = next;
-        let _ = self.config.save();
-        cx.notify();
+    fn update_composer_preview(&mut self, text: &str) {
+        if has_whatsapp_formatting(text) {
+            let md = format_message_to_markdown(text, None, |id| {
+                self.mention_names.get(id).map(String::as_str)
+            });
+            self.composer_preview_markdown = SharedString::from(md);
+        } else if !self.composer_preview_markdown.is_empty() {
+            self.composer_preview_markdown = SharedString::default();
+        }
+    }
 
-        let client = self.client.clone();
-        let rx = run_on_tokio(async move { client.set_presence(next).await });
+    pub fn apply_composer_format(
+        &mut self,
+        format: ComposerFormat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (current_text, selected_range) = {
+            let state = self.composer_input.read(cx);
+            (state.value().to_string(), state.selected_range())
+        };
+        let (next_text, next_range) =
+            apply_composer_format(&current_text, selected_range, format);
+
+        self.composer_input.update(cx, |state, cx| {
+            state.replace_all(next_text.clone(), window, cx);
+            state.set_selected_range(next_range, cx);
+            state.focus(window, cx);
+        });
+        self.update_composer_preview(&next_text);
+        if !next_text.trim().is_empty() {
+            self.notify_typing(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn notify_typing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(chat_id) = self.selected_chat_id.clone() else {
+            return;
+        };
+        if !is_regular_chat_id(&chat_id) {
+            return;
+        }
+        if self.outgoing_typing_chat.as_deref() != Some(chat_id.as_str()) {
+            self.stop_outgoing_typing();
+            if let Some(tx) = &self.realtime_tx {
+                let _ = tx.send(RealtimeCommand::TypingStart(chat_id.clone()));
+            }
+            self.outgoing_typing_chat = Some(chat_id.clone());
+        } else if let Some(tx) = &self.realtime_tx {
+            let _ = tx.send(RealtimeCommand::TypingStart(chat_id.clone()));
+        }
+
+        self.outgoing_typing_gen = self.outgoing_typing_gen.wrapping_add(1);
+        let generation = self.outgoing_typing_gen;
+        let rx = run_on_tokio(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        });
+
         cx.spawn_in(window, async move |this, cx| {
-            let res = rx.await;
-            let _ = this.update_in(cx, |shell, window, cx| match res {
-                Ok(Ok(())) => {
-                    window.push_notification(
-                        if next {
-                            "Presence set to Online"
-                        } else {
-                            "Presence set to Invisible"
-                        },
-                        cx,
-                    );
+            let _ = rx.await;
+            let _ = this.update_in(cx, |shell, _, _| {
+                if shell.outgoing_typing_gen == generation
+                    && shell.outgoing_typing_chat.as_deref() == Some(chat_id.as_str())
+                {
+                    shell.stop_outgoing_typing();
                 }
-                Ok(Err(ApiError::Unauthorized)) => shell.handle_unauthorized(window, cx),
-                Ok(Err(err)) => {
-                    window.push_notification(format!("Failed to set presence: {err}"), cx);
-                }
-                Err(_) => {}
             });
         })
         .detach();
+    }
+
+    fn stop_outgoing_typing(&mut self) {
+        self.outgoing_typing_gen = self.outgoing_typing_gen.wrapping_add(1);
+        if let Some(prev_chat) = self.outgoing_typing_chat.take()
+            && let Some(tx) = &self.realtime_tx
+        {
+            let _ = tx.send(RealtimeCommand::TypingStop(prev_chat));
+        }
     }
 
     pub fn sync_contacts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -739,6 +822,12 @@ impl AppShell {
                     self.socket_connected = true;
                     changed = true;
                 }
+                if let Some(active_id) = self.selected_chat_id.as_deref()
+                    && is_regular_chat_id(active_id)
+                    && let Some(tx) = &self.realtime_tx
+                {
+                    let _ = tx.send(RealtimeCommand::SubscribePresence(active_id.to_string()));
+                }
             }
             RealtimeEvent::SocketDisconnected(_) => {
                 if self.socket_connected {
@@ -748,18 +837,24 @@ impl AppShell {
             }
             RealtimeEvent::WhatsAppConnection(update) => {
                 self.wa_state = update.state;
-                self.qr_code = update.qr_code;
-                self.pairing_code = update.pairing_code;
-                self.connect_error = update.error;
-                self.connect_loading = false;
-                if update.state.is_connected() && self.screen == AppScreen::WhatsAppConnect {
+                self.status_error = update.error;
+                if update.state.is_connected() && self.screen == AppScreen::WhatsAppUnavailable {
                     self.screen = AppScreen::Workspace;
                     self.fetch_chats(cx);
+                } else if !update.state.is_connected() && self.screen == AppScreen::Workspace {
+                    self.screen = AppScreen::WhatsAppUnavailable;
                 }
                 changed = true;
             }
             RealtimeEvent::MessageReceived(msg) => {
-                let should_notify = !msg.from_me
+                if !is_regular_chat_id(&msg.chat_id) {
+                    return;
+                }
+                if !msg.from_me {
+                    self.typing_by_chat.remove(&msg.chat_id);
+                }
+
+                let should_notify = should_notify_message(&msg)
                     && self.config.notifications_enabled
                     && !self
                         .chats
@@ -848,16 +943,15 @@ impl AppShell {
                             cx,
                         );
                     }
-                    if !msg.from_me
-                        && let Some(tx) = &self.realtime_tx
-                    {
-                        let _ = tx.send(RealtimeCommand::MarkRead(msg.chat_id.clone()));
-                    }
+                    // Always keep Read Receipts OFF on desktop (clear only local unread count)
                 }
                 self.bump_chat_from_message(&msg);
                 changed = true;
             }
             RealtimeEvent::MessageUpdated(ev) => {
+                if !is_regular_chat_id(&ev.chat_id) {
+                    return;
+                }
                 if self.selected_chat_id.as_deref() == Some(ev.chat_id.as_str())
                     && let Some(msg) = self.messages.iter_mut().find(|m| m.id == ev.message_id)
                 {
@@ -873,6 +967,9 @@ impl AppShell {
                 message_id,
                 chat_id,
             } => {
+                if !is_regular_chat_id(&chat_id) {
+                    return;
+                }
                 if self.selected_chat_id.as_deref() == Some(chat_id.as_str()) {
                     let prev_len = self.messages.len();
                     self.messages.retain(|m| m.id != message_id);
@@ -884,10 +981,16 @@ impl AppShell {
                 }
             }
             RealtimeEvent::ChatUpdated(updated) => {
+                if !is_regular_chat_id(&updated.id) {
+                    return;
+                }
                 self.upsert_chat(updated);
                 changed = true;
             }
             RealtimeEvent::ChatDeleted { chat_id } => {
+                if !is_regular_chat_id(&chat_id) {
+                    return;
+                }
                 let prev_len = self.chats.len();
                 self.chats.retain(|c| c.id != chat_id);
                 if self.chats.len() != prev_len {
@@ -904,8 +1007,61 @@ impl AppShell {
                 }
             }
             RealtimeEvent::TypingUpdated(ev) => {
-                let prev = self.typing_by_chat.insert(ev.chat_id, ev.is_typing);
-                if prev != Some(ev.is_typing) {
+                if !is_regular_chat_id(&ev.chat_id) {
+                    return;
+                }
+                if ev.is_typing {
+                    let is_group = self
+                        .chats
+                        .iter()
+                        .find(|c| c.id == ev.chat_id)
+                        .is_some_and(|c| c.is_group);
+                    let label: SharedString = if is_group {
+                        let sender_raw = ev.sender_id.split('@').next().unwrap_or(&ev.sender_id);
+                        let sender_key = sender_raw.split(':').next().unwrap_or(sender_raw);
+                        let display = ev
+                            .sender_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| self.mention_names.get(sender_key).map(String::as_str))
+                            .unwrap_or(sender_key);
+                        if display.is_empty() {
+                            "typing…".into()
+                        } else {
+                            format!("{display} is typing…").into()
+                        }
+                    } else {
+                        "typing…".into()
+                    };
+
+                    self.typing_gen_counter = self.typing_gen_counter.wrapping_add(1);
+                    let generation = self.typing_gen_counter;
+                    self.typing_by_chat.insert(
+                        ev.chat_id.clone(),
+                        TypingIndicator { label, generation },
+                    );
+
+                    let chat_id_for_timeout = ev.chat_id.clone();
+                    let rx = run_on_tokio(async move {
+                        tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+                    });
+                    cx.spawn_in(window, async move |this, cx| {
+                        let _ = rx.await;
+                        let _ = this.update_in(cx, |shell, _, cx| {
+                            if shell
+                                .typing_by_chat
+                                .get(&chat_id_for_timeout)
+                                .is_some_and(|t| t.generation == generation)
+                            {
+                                shell.typing_by_chat.remove(&chat_id_for_timeout);
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                    changed = true;
+                } else if self.typing_by_chat.remove(&ev.chat_id).is_some() {
                     changed = true;
                 }
             }
@@ -943,6 +1099,9 @@ impl AppShell {
     }
 
     fn bump_chat_from_message(&mut self, msg: &Message) {
+        if !is_regular_chat_id(&msg.chat_id) {
+            return;
+        }
         let raw_preview = msg
             .text
             .clone()
@@ -967,6 +1126,9 @@ impl AppShell {
     }
 
     fn upsert_chat(&mut self, updated: Chat) {
+        if !is_regular_chat_id(&updated.id) {
+            return;
+        }
         if !updated.is_group {
             let name = updated.name.trim();
             if !name.is_empty() {
@@ -1164,11 +1326,11 @@ impl AppShell {
             let _ = this.update_in(cx, |shell, window, cx| {
                 shell.loading_chats = false;
                 match res {
-                    Ok(Ok((status, chats, contacts))) => {
+                    Ok(Ok((status, mut chats, contacts))) => {
                         shell.wa_state = status.state;
-                        shell.qr_code = status.qr_code;
-                        shell.pairing_code = status.pairing_code;
+                        shell.status_error = None;
                         if status.state.is_connected() {
+                            chats.retain(|c| is_regular_chat_id(&c.id));
                             tracing::info!(
                                 "Loaded {} chats and {} contacts",
                                 chats.len(),
@@ -1184,16 +1346,20 @@ impl AppShell {
                                 shell.rebuild_message_cache();
                                 shell.reset_message_scroller(false, cx);
                             }
+                            let client_for_presence = shell.client.clone();
+                            let _ = run_on_tokio(async move {
+                                let _ = client_for_presence.set_presence(false).await;
+                            });
                         } else {
-                            shell.screen = AppScreen::WhatsAppConnect;
+                            shell.screen = AppScreen::WhatsAppUnavailable;
                         }
                     }
                     Ok(Err(ApiError::Unauthorized)) => {
                         shell.handle_unauthorized(window, cx);
                     }
                     Ok(Err(err)) => {
-                        shell.screen = AppScreen::WhatsAppConnect;
-                        shell.connect_error = Some(err.to_string());
+                        shell.screen = AppScreen::WhatsAppUnavailable;
+                        shell.status_error = Some(err.to_string());
                     }
                     Err(_) => {}
                 }
@@ -1215,10 +1381,11 @@ impl AppShell {
             let res = rx.await;
             let _ = this.update(cx, |shell, cx| {
                 shell.loading_chats = false;
-                if let Ok((Ok(chats), contacts_res)) = res {
+                if let Ok((Ok(mut chats), contacts_res)) = res {
                     if let Ok(contacts) = contacts_res {
                         shell.contacts = contacts;
                     }
+                    chats.retain(|c| is_regular_chat_id(&c.id));
                     tracing::info!(
                         "Loaded {} chats and {} contacts",
                         chats.len(),
@@ -1239,73 +1406,11 @@ impl AppShell {
         .detach();
     }
 
-    pub fn connect_whatsapp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.connect_loading {
-            return;
-        }
-        self.connect_loading = true;
-        self.connect_error = None;
-        cx.notify();
-
-        let client = self.client.clone();
-        let rx = run_on_tokio(async move { client.connect_whatsapp().await });
-
-        cx.spawn_in(window, async move |this, cx| {
-            let res = rx.await;
-            let _ = this.update_in(cx, |shell, window, cx| {
-                shell.connect_loading = false;
-                match res {
-                    Ok(Ok(())) => {
-                        shell.refresh_status_and_chats(window, cx);
-                    }
-                    Ok(Err(ApiError::Unauthorized)) => shell.handle_unauthorized(window, cx),
-                    Ok(Err(err)) => shell.connect_error = Some(err.to_string()),
-                    Err(_) => {}
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub fn request_pairing_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.connect_loading {
-            return;
-        }
-        let phone = self.phone_input.read(cx).value().trim().to_string();
-        if phone.is_empty() {
-            self.connect_error = Some("Enter a phone number with country code.".to_string());
-            cx.notify();
-            return;
-        }
-
-        self.connect_loading = true;
-        self.connect_error = None;
-        cx.notify();
-
-        let client = self.client.clone();
-        let rx = run_on_tokio(async move { client.request_pairing_code(&phone).await });
-
-        cx.spawn_in(window, async move |this, cx| {
-            let res = rx.await;
-            let _ = this.update_in(cx, |shell, window, cx| {
-                shell.connect_loading = false;
-                match res {
-                    Ok(Ok(code)) => {
-                        shell.wa_state = WhatsAppConnectionState::Pairing;
-                        shell.pairing_code = Some(code);
-                    }
-                    Ok(Err(ApiError::Unauthorized)) => shell.handle_unauthorized(window, cx),
-                    Ok(Err(err)) => shell.connect_error = Some(err.to_string()),
-                    Err(_) => {}
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     pub fn select_chat(&mut self, chat_id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !is_regular_chat_id(&chat_id) {
+            return;
+        }
+        self.stop_outgoing_typing();
         self.selected_chat_id = Some(chat_id.clone());
         self.reply_target = None;
         self.messages.clear();
@@ -1319,12 +1424,11 @@ impl AppShell {
         {
             chat.unread_count = 0;
             self.rebuild_chat_cache();
-            if let Some(tx) = &self.realtime_tx {
-                let _ = tx.send(RealtimeCommand::MarkRead(chat_id.clone()));
-            }
-            let client = self.client.clone();
-            let id_for_read = chat_id.clone();
-            let _ = run_on_tokio(async move { client.mark_chat_read(&id_for_read).await });
+        }
+        // Always keep Read Receipts OFF (do not send MarkRead to WhatsApp),
+        // but subscribe to presence so typing indicators sync in real time.
+        if let Some(tx) = &self.realtime_tx {
+            let _ = tx.send(RealtimeCommand::SubscribePresence(chat_id.clone()));
         }
 
         cx.notify();
@@ -1520,17 +1624,30 @@ impl AppShell {
                 match res {
                     Ok(Ok(older)) => {
                         shell.has_more_messages = older.len() >= 50;
-                        let mut added = 0usize;
-                        for msg in older {
-                            if !shell.messages.iter().any(|m| m.id == msg.id) {
-                                shell.messages.push(msg);
-                                added += 1;
+                        let mut incoming: Vec<Message> = older
+                            .into_iter()
+                            .filter(|msg| !shell.messages.iter().any(|m| m.id == msg.id))
+                            .collect();
+                        if !incoming.is_empty() {
+                            incoming.sort_by_key(|m| m.timestamp);
+                            let added = incoming.len();
+                            let all_strictly_older = incoming
+                                .last()
+                                .is_some_and(|last| last.timestamp <= earliest_ts);
+                            if all_strictly_older {
+                                incoming.extend(std::mem::take(&mut shell.messages));
+                                shell.messages = incoming;
+                                shell.rebuild_message_cache();
+                                shell.message_scroller.update(cx, |s, cx| {
+                                    s.prepend(added, cx);
+                                });
+                            } else {
+                                shell.messages.extend(incoming);
+                                shell.messages.sort_by_key(|m| m.timestamp);
+                                shell.rebuild_message_cache();
+                                shell.reset_message_scroller(false, cx);
                             }
-                        }
-                        if added > 0 {
-                            shell.messages.sort_by_key(|m| m.timestamp);
-                            shell.rebuild_message_cache();
-                            shell.reset_message_scroller(false, cx);
+                            shell.prefetch_recent_images(window, cx);
                         }
                     }
                     Ok(Err(ApiError::Unauthorized)) => shell.handle_unauthorized(window, cx),
@@ -1584,21 +1701,176 @@ impl AppShell {
         cx.notify();
     }
 
+    fn stage_file_path(&mut self, path: PathBuf, is_temp: bool) -> bool {
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return false;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            return false;
+        }
+        let id = UPLOAD_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("attachment")
+            .to_string();
+        let file_size = meta.len();
+        let size_label = format_file_size(file_size);
+        let is_image = is_image_file_path(&path);
+
+        self.staged_attachments.push(StagedAttachment {
+            id,
+            path,
+            file_name: SharedString::from(file_name),
+            size_label: SharedString::from(size_label),
+            is_image,
+            is_temp,
+        });
+        true
+    }
+
+    pub fn stage_clipboard_item(
+        &mut self,
+        item: &ClipboardItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.selected_chat_id.is_none() || self.active_upload.is_some() {
+            return false;
+        }
+        let mut staged_any = false;
+        for entry in item.entries() {
+            match entry {
+                ClipboardEntry::Image(img) => {
+                    let temp_id = UPLOAD_COUNTER.fetch_add(1, Ordering::Relaxed);
+                    match save_clipboard_image_temp(temp_id, img.format(), img.bytes()) {
+                        Ok(path) => {
+                            if self.stage_file_path(path, true) {
+                                staged_any = true;
+                            }
+                        }
+                        Err(err) => {
+                            window.push_notification(
+                                format!("Failed to read clipboard image: {err}"),
+                                cx,
+                            );
+                        }
+                    }
+                }
+                ClipboardEntry::ExternalPaths(external) => {
+                    for path in external.paths() {
+                        if self.stage_file_path(path.clone(), false) {
+                            staged_any = true;
+                        }
+                    }
+                }
+                ClipboardEntry::String(_) => {}
+            }
+        }
+        if staged_any {
+            cx.notify();
+        }
+        staged_any
+    }
+
+    pub fn remove_staged_attachment(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(pos) = self.staged_attachments.iter().position(|a| a.id == id) {
+            let removed = self.staged_attachments.remove(pos);
+            if removed.is_temp {
+                let _ = std::fs::remove_file(&removed.path);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn clear_staged_attachments(&mut self, cx: &mut Context<Self>) {
+        for att in self.staged_attachments.drain(..) {
+            if att.is_temp {
+                let _ = std::fs::remove_file(&att.path);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn pick_files_to_stage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_upload.is_some() || self.selected_chat_id.is_none() {
+            return;
+        }
+
+        let rx = run_on_tokio(async move {
+            tokio::task::spawn_blocking(|| {
+                rfd::FileDialog::new()
+                    .set_title("Select files or photos to stage")
+                    .add_filter("All Files", &["*"])
+                    .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
+                    .add_filter("Videos", &["mp4", "mov", "webm", "mkv"])
+                    .add_filter("Audio", &["ogg", "mp3", "wav", "m4a", "opus"])
+                    .add_filter(
+                        "Documents",
+                        &["pdf", "doc", "docx", "xls", "xlsx", "txt", "zip"],
+                    )
+                    .pick_files()
+            })
+            .await
+            .ok()
+            .flatten()
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Some(paths)) = rx.await else {
+                return;
+            };
+
+            let _ = this.update_in(cx, |shell, _, cx| {
+                let mut staged = 0usize;
+                for path in paths {
+                    if shell.stage_file_path(path, false) {
+                        staged += 1;
+                    }
+                }
+                if staged > 0 {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn send_current_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.sending_message {
+        if self.sending_message || self.active_upload.is_some() {
             return;
         }
         let Some(chat_id) = self.selected_chat_id.clone() else {
             return;
         };
+
         let text = self.composer_input.read(cx).value().trim().to_string();
+
+        if !self.staged_attachments.is_empty() {
+            self.stop_outgoing_typing();
+            let queue = std::mem::take(&mut self.staged_attachments);
+            let caption = if text.is_empty() {
+                None
+            } else {
+                self.composer_input
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self.composer_preview_markdown = SharedString::default();
+                Some(text)
+            };
+            let reply_to = self.reply_target.take().map(|r| r.message_id);
+            self.start_staged_uploads(chat_id, queue, caption, reply_to, window, cx);
+            return;
+        }
+
         if text.is_empty() {
             return;
         }
 
+        self.stop_outgoing_typing();
         let reply_to = self.reply_target.take().map(|r| r.message_id);
         self.composer_input
             .update(cx, |state, cx| state.set_value("", window, cx));
+        self.composer_preview_markdown = SharedString::default();
         self.sending_message = true;
         cx.notify();
 
@@ -1647,88 +1919,76 @@ impl AppShell {
         .detach();
     }
 
-    pub fn pick_and_send_media(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_upload.is_some() {
-            return;
-        }
-        let Some(chat_id) = self.selected_chat_id.clone() else {
-            return;
-        };
-
-        let rx = run_on_tokio(async move {
-            tokio::task::spawn_blocking(|| {
-                rfd::FileDialog::new()
-                    .set_title("Select a file to send")
-                    .add_filter("All Files", &["*"])
-                    .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
-                    .add_filter("Videos", &["mp4", "mov", "webm", "mkv"])
-                    .add_filter("Audio", &["ogg", "mp3", "wav", "m4a", "opus"])
-                    .add_filter(
-                        "Documents",
-                        &["pdf", "doc", "docx", "xls", "xlsx", "txt", "zip"],
-                    )
-                    .pick_file()
-            })
-            .await
-            .ok()
-            .flatten()
-        });
-
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(Some(path)) = rx.await else {
-                return;
-            };
-
-            let _ = this.update_in(cx, |shell, window, cx| {
-                shell.start_media_upload(chat_id, path, window, cx);
-            });
-        })
-        .detach();
-    }
-
-    fn start_media_upload(
+    fn start_staged_uploads(
         &mut self,
         chat_id: String,
-        path: PathBuf,
+        mut remaining: Vec<StagedAttachment>,
+        first_caption: Option<String>,
+        first_reply_to: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let upload_id = format!("up-{}", UPLOAD_COUNTER.fetch_add(1, Ordering::Relaxed));
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("attachment")
-            .to_string();
+        if remaining.is_empty() {
+            self.active_upload = None;
+            cx.notify();
+            return;
+        }
 
-        let caption_text = self.composer_input.read(cx).value().trim().to_string();
-        let caption = if caption_text.is_empty() {
-            None
-        } else {
-            self.composer_input
-                .update(cx, |state, cx| state.set_value("", window, cx));
-            Some(caption_text)
-        };
-        let reply_to = self.reply_target.take().map(|r| r.message_id);
+        let current = remaining.remove(0);
+        let upload_id = format!("up-{}", UPLOAD_COUNTER.fetch_add(1, Ordering::Relaxed));
 
         self.active_upload = Some(ActiveUpload {
             id: upload_id.clone(),
-            file_name: SharedString::from(file_name),
+            file_name: current.file_name.clone(),
             stage_label: "Uploading to server…".into(),
-            progress: 15.0,
+            progress: 10.0,
         });
         cx.notify();
 
         let client = self.client.clone();
         let target_chat = chat_id.clone();
         let uid = upload_id.clone();
+        let path_to_send = current.path.clone();
+        let is_temp = current.is_temp;
+        let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<(f32, String)>();
+
+        let uid_for_prog = upload_id.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some((pct, label)) = prog_rx.recv().await {
+                let Ok(_) = this.update_in(cx, |shell, _, cx| {
+                    if let Some(u) = shell.active_upload.as_mut()
+                        && u.id == uid_for_prog
+                    {
+                        u.progress = pct;
+                        u.stage_label = SharedString::from(label);
+                        cx.notify();
+                    }
+                }) else {
+                    break;
+                };
+            }
+        })
+        .detach();
+
         let rx = run_on_tokio(async move {
             client
-                .send_media_message(&target_chat, &path, caption, reply_to, Some(uid))
+                .send_media_message(
+                    &target_chat,
+                    &path_to_send,
+                    first_caption,
+                    first_reply_to,
+                    Some(uid),
+                    Some(prog_tx),
+                )
                 .await
         });
 
+        let path_cleanup = current.path;
         cx.spawn_in(window, async move |this, cx| {
             let res = rx.await;
+            if is_temp {
+                let _ = std::fs::remove_file(&path_cleanup);
+            }
             let _ = this.update_in(cx, |shell, window, cx| {
                 if shell
                     .active_upload
@@ -1742,10 +2002,21 @@ impl AppShell {
                         if shell.selected_chat_id.as_deref() == Some(chat_id.as_str())
                             && !shell.messages.iter().any(|m| m.id == sent_msg.id)
                         {
+                            let is_tail = shell
+                                .messages
+                                .last()
+                                .is_none_or(|last| sent_msg.timestamp >= last.timestamp);
                             shell.messages.push(sent_msg.clone());
-                            shell.messages.sort_by_key(|m| m.timestamp);
-                            shell.rebuild_message_cache();
-                            shell.reset_message_scroller(true, cx);
+                            if is_tail {
+                                shell.rebuild_message_cache();
+                                shell.message_scroller.update(cx, |s, cx| {
+                                    s.append(1, cx);
+                                });
+                            } else {
+                                shell.messages.sort_by_key(|m| m.timestamp);
+                                shell.rebuild_message_cache();
+                                shell.reset_message_scroller(false, cx);
+                            }
                             if matches!(sent_msg.r#type, MessageType::Image | MessageType::Sticker) {
                                 let mime = sent_msg.media.as_ref().and_then(|m| m.mimetype.clone());
                                 let name = sent_msg.media.as_ref().and_then(|m| m.file_name.clone());
@@ -1760,9 +2031,23 @@ impl AppShell {
                             }
                         }
                         shell.bump_chat_from_message(&sent_msg);
+                        if !remaining.is_empty() {
+                            shell.start_staged_uploads(chat_id, remaining, None, None, window, cx);
+                        }
                     }
-                    Ok(Err(ApiError::Unauthorized)) => shell.handle_unauthorized(window, cx),
+                    Ok(Err(ApiError::Unauthorized)) => {
+                        for rem in remaining {
+                            if rem.is_temp {
+                                let _ = std::fs::remove_file(&rem.path);
+                            }
+                        }
+                        shell.handle_unauthorized(window, cx);
+                    }
                     Ok(Err(err)) => {
+                        // Put remaining items back in staging so user can retry without losing them
+                        for rem in remaining.into_iter().rev() {
+                            shell.staged_attachments.insert(0, rem);
+                        }
                         window.push_notification(format!("Media upload failed: {err}"), cx);
                     }
                     Err(_) => {}
@@ -2127,6 +2412,7 @@ impl AppShell {
     }
 
     fn handle_unauthorized(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.stop_outgoing_typing();
         self.stop_realtime();
         self.client.clear_cookies();
         let _ = StoredSession::clear();
@@ -2139,13 +2425,15 @@ impl AppShell {
         self.messages.clear();
         self.message_rows = Rc::new(Vec::new());
         self.reply_target = None;
+        self.clear_staged_attachments(cx);
+        self.composer_preview_markdown = SharedString::default();
+        self.typing_by_chat.clear();
         self.active_upload = None;
         self.message_search_open = false;
         self.message_search_results.clear();
         self.reset_message_scroller(false, cx);
         self.selected_chat_id = None;
-        self.qr_code = None;
-        self.pairing_code = None;
+        self.status_error = None;
         self.screen = AppScreen::Login;
         self.auth_error = None;
         cx.notify();
@@ -2169,7 +2457,9 @@ impl Render for AppShell {
                 AppScreen::CheckingSession => views::auth::render_checking_session(cx),
                 AppScreen::Login => views::auth::render_login(self, window, cx),
                 AppScreen::TwoFactor => views::auth::render_two_factor(self, window, cx),
-                AppScreen::WhatsAppConnect => views::connect::render_connect(self, window, cx),
+                AppScreen::WhatsAppUnavailable => {
+                    views::auth::render_whatsapp_unavailable(self, window, cx)
+                }
                 AppScreen::Workspace => views::workspace::render_workspace(self, window, cx),
             });
 

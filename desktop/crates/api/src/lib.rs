@@ -9,9 +9,9 @@ pub use config::{
     AppConfig, DEFAULT_SERVER_URL, StoredSession, media_cache_dir, normalize_server_url,
 };
 pub use formatter::{
-    InlineNode, MessageBlock, build_mention_lookup, format_message_plain_for_copy,
-    format_message_to_markdown, parse_inline_nodes, parse_message_blocks,
-    replace_mentions_with_names, to_safe_href,
+    ComposerFormat, InlineNode, MessageBlock, apply_composer_format, build_mention_lookup,
+    format_message_plain_for_copy, format_message_to_markdown, has_whatsapp_formatting,
+    parse_inline_nodes, parse_message_blocks, replace_mentions_with_names, to_safe_href,
 };
 pub use models::*;
 pub use realtime::{

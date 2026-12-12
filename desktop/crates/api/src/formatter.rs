@@ -1208,4 +1208,258 @@ mod tests {
         assert!(matches!(nodes[3], InlineNode::Link { .. }));
         assert!(matches!(nodes[5], InlineNode::Mention { .. }));
     }
+
+    #[test]
+    fn composer_formatting_wraps_unwraps_and_handles_lists() {
+        // Wrap selection
+        let (out, sel) = apply_composer_format("halo dunia", 5..10, ComposerFormat::Bold);
+        assert_eq!(out, "halo *dunia*");
+        assert_eq!(sel, 6..11);
+
+        // Toggle unwrap
+        let (out2, sel2) = apply_composer_format(&out, sel, ComposerFormat::Bold);
+        assert_eq!(out2, "halo dunia");
+        assert_eq!(sel2, 5..10);
+
+        // Empty selection places cursor inside markers
+        let (out3, sel3) = apply_composer_format("tes ", 4..4, ComposerFormat::Italic);
+        assert_eq!(out3, "tes __");
+        assert_eq!(sel3, 5..5);
+
+        // Multi-line bullet and numbered
+        let (out4, _) = apply_composer_format("satu\ndua", 0..8, ComposerFormat::NumberedList);
+        assert_eq!(out4, "1. satu\n2. dua");
+        let (out5, _) = apply_composer_format(&out4, 0..out4.len(), ComposerFormat::NumberedList);
+        assert_eq!(out5, "satu\ndua");
+
+        // Detection
+        assert!(has_whatsapp_formatting("*tebal*"));
+        assert!(has_whatsapp_formatting("- item"));
+        assert!(!has_whatsapp_formatting("halo biasa saja"));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComposerFormat {
+    Bold,
+    Italic,
+    Strike,
+    InlineCode,
+    CodeBlock,
+    Quote,
+    BulletList,
+    NumberedList,
+}
+
+fn clamp_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn apply_inline_format(
+    text: &str,
+    start: usize,
+    end: usize,
+    marker: char,
+) -> (String, std::ops::Range<usize>) {
+    let m_len = marker.len_utf8();
+    let selected = &text[start..end];
+
+    if selected.len() >= m_len * 2
+        && selected.starts_with(marker)
+        && selected.ends_with(marker)
+    {
+        let inner = &selected[m_len..selected.len() - m_len];
+        let mut out = String::with_capacity(text.len() - m_len * 2);
+        out.push_str(&text[..start]);
+        out.push_str(inner);
+        out.push_str(&text[end..]);
+        return (out, start..start + inner.len());
+    }
+
+    if start >= m_len
+        && text[start - m_len..start].starts_with(marker)
+        && text[end..].starts_with(marker)
+    {
+        let mut out = String::with_capacity(text.len() - m_len * 2);
+        out.push_str(&text[..start - m_len]);
+        out.push_str(selected);
+        out.push_str(&text[end + m_len..]);
+        return (out, (start - m_len)..(end - m_len));
+    }
+
+    let mut out = String::with_capacity(text.len() + m_len * 2);
+    out.push_str(&text[..start]);
+    out.push(marker);
+    out.push_str(selected);
+    out.push(marker);
+    out.push_str(&text[end..]);
+
+    if start == end {
+        let pos = start + m_len;
+        (out, pos..pos)
+    } else {
+        (out, (start + m_len)..(end + m_len))
+    }
+}
+
+fn apply_code_block_format(
+    text: &str,
+    start: usize,
+    end: usize,
+) -> (String, std::ops::Range<usize>) {
+    let selected = &text[start..end];
+    if let Some(inner) = selected
+        .strip_prefix("```\n")
+        .and_then(|s| s.strip_suffix("\n```"))
+    {
+        let mut out = String::with_capacity(text.len());
+        out.push_str(&text[..start]);
+        out.push_str(inner);
+        out.push_str(&text[end..]);
+        return (out, start..start + inner.len());
+    }
+
+    let open = "```\n";
+    let close = "\n```";
+    let mut out = String::with_capacity(text.len() + open.len() + close.len());
+    out.push_str(&text[..start]);
+    out.push_str(open);
+    out.push_str(selected);
+    out.push_str(close);
+    out.push_str(&text[end..]);
+
+    if start == end {
+        let pos = start + open.len();
+        (out, pos..pos)
+    } else {
+        (out, (start + open.len())..(end + open.len()))
+    }
+}
+
+fn strip_numbered_prefix(line: &str) -> Option<&str> {
+    let digits = line.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    line[digits..].strip_prefix(". ")
+}
+
+fn apply_line_prefix_format(
+    text: &str,
+    start: usize,
+    end: usize,
+    format: ComposerFormat,
+) -> (String, std::ops::Range<usize>) {
+    let line_start = text[..start].rfind('\n').map_or(0, |idx| idx + 1);
+    let search_from = if end > start && text[..end].ends_with('\n') {
+        end - 1
+    } else {
+        end
+    };
+    let line_end = text[search_from..]
+        .find('\n')
+        .map_or(text.len(), |rel| search_from + rel);
+
+    let block = &text[line_start..line_end];
+    let lines: Vec<&str> = block.split('\n').collect();
+    let all_prefixed = lines.iter().all(|line| match format {
+        ComposerFormat::Quote => line.starts_with("> "),
+        ComposerFormat::BulletList => line.starts_with("- ") || line.starts_with("* "),
+        ComposerFormat::NumberedList => strip_numbered_prefix(line).is_some(),
+        _ => false,
+    });
+
+    let transformed: Vec<String> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, line)| {
+            if all_prefixed {
+                match format {
+                    ComposerFormat::Quote => line.strip_prefix("> ").unwrap_or(line).to_string(),
+                    ComposerFormat::BulletList => line
+                        .strip_prefix("- ")
+                        .or_else(|| line.strip_prefix("* "))
+                        .unwrap_or(line)
+                        .to_string(),
+                    ComposerFormat::NumberedList => {
+                        strip_numbered_prefix(line).unwrap_or(line).to_string()
+                    }
+                    _ => (*line).to_string(),
+                }
+            } else {
+                match format {
+                    ComposerFormat::Quote => format!("> {line}"),
+                    ComposerFormat::BulletList => format!("- {line}"),
+                    ComposerFormat::NumberedList => format!("{}. {line}", i + 1),
+                    _ => (*line).to_string(),
+                }
+            }
+        })
+        .collect();
+
+    let replacement = transformed.join("\n");
+    let mut out = String::with_capacity(text.len() + replacement.len());
+    out.push_str(&text[..line_start]);
+    out.push_str(&replacement);
+    out.push_str(&text[line_end..]);
+
+    if start == end {
+        let new_len = replacement.len() as isize;
+        let old_len = block.len() as isize;
+        let pos = ((start as isize + (new_len - old_len)).max(line_start as isize)) as usize;
+        let pos = clamp_char_boundary(&out, pos);
+        (out, pos..pos)
+    } else {
+        (out, line_start..line_start + replacement.len())
+    }
+}
+
+/// Applies WhatsApp Markdown formatting at a UTF-8 byte range, returning updated text and selection range.
+pub fn apply_composer_format(
+    text: &str,
+    range: std::ops::Range<usize>,
+    format: ComposerFormat,
+) -> (String, std::ops::Range<usize>) {
+    let s = clamp_char_boundary(text, range.start.min(range.end));
+    let e = clamp_char_boundary(text, range.start.max(range.end));
+
+    match format {
+        ComposerFormat::Bold => apply_inline_format(text, s, e, '*'),
+        ComposerFormat::Italic => apply_inline_format(text, s, e, '_'),
+        ComposerFormat::Strike => apply_inline_format(text, s, e, '~'),
+        ComposerFormat::InlineCode => apply_inline_format(text, s, e, '`'),
+        ComposerFormat::CodeBlock => apply_code_block_format(text, s, e),
+        ComposerFormat::Quote | ComposerFormat::BulletList | ComposerFormat::NumberedList => {
+            apply_line_prefix_format(text, s, e, format)
+        }
+    }
+}
+
+/// Returns true if the message draft contains WhatsApp formatting syntax worth previewing.
+pub fn has_whatsapp_formatting(text: &str) -> bool {
+    if text.trim().is_empty() {
+        return false;
+    }
+    let blocks = parse_message_blocks(text);
+    blocks.iter().any(|block| match block {
+        MessageBlock::CodeBlock(_)
+        | MessageBlock::Blockquote(_)
+        | MessageBlock::BulletList(_)
+        | MessageBlock::NumberedList { .. } => true,
+        MessageBlock::Paragraph(lines) => lines.iter().any(|line_nodes| {
+            line_nodes.iter().any(|node| {
+                matches!(
+                    node,
+                    InlineNode::Bold(_)
+                        | InlineNode::Italic(_)
+                        | InlineNode::Strike(_)
+                        | InlineNode::Code(_)
+                )
+            })
+        }),
+    })
 }

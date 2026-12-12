@@ -15,9 +15,10 @@ export function shouldNotifyForMessage(message: Pick<Message, "fromMe" | "chatId
   const isStatus = message.chatId === "status@broadcast";
   const isChannel = message.chatId.endsWith("@newsletter");
   const isReaction = message.type === "reaction";
+  const normalizedText = (message.text || "").trim().toLowerCase();
   const isWaitingForMessage =
     message.text === WAITING_FOR_MESSAGE_TEXT ||
-    Boolean(message.text?.startsWith("Waiting for this message"));
+    normalizedText.startsWith("waiting for this message");
   const isUnsupported =
     message.type === "unknown" ||
     !message.type ||

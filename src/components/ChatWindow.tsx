@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useLayoutEffect, useRef, useMemo, useState, useCallback } from "react";
-import type { Message, Chat, MediaUploadItem } from "@/types";
+import type { Message, Chat, MediaUploadItem, TypingEvent, MessageEvent } from "@/types";
+import { getSocket } from "@/lib/socket";
 import MessageBubble from "@/components/MessageBubble";
 import MessageInput from "@/components/MessageInput";
 import {
@@ -15,7 +16,6 @@ import {
   CloseIcon,
   DocumentIcon,
 } from "@/components/Icons";
-import { getContactStatus } from "@/lib/api";
 
 interface ChatWindowProps {
   chat: Chat | null;
@@ -73,7 +73,8 @@ export default function ChatWindow({
   const [replyingTo, setReplyingTo] = useState<Message | null>(null);
   const [localHighlightedId, setLocalHighlightedId] = useState<string | null>(null);
   const [showScrollBottomBtn, setShowScrollBottomBtn] = useState(false);
-  const [contactStatus, setContactStatus] = useState<string | null>(null);
+  const [typingUsers, setTypingUsers] = useState<Record<string, string>>({});
+  const typingTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
   // Resolve human-readable participant/contact name
   const resolveSenderName = useCallback(
@@ -192,27 +193,100 @@ export default function ChatWindow({
   const prevMessagesRef = useRef<Message[]>([]);
   const prependScrollInfoRef = useRef<{ prevScrollHeight: number; prevScrollTop: number } | null>(null);
 
-  // Fetch WhatsApp user bio / status text
+  // Subscribe to typing presence updates for active chat (with 12s auto-clear & incoming message clear)
   useEffect(() => {
-    if (!chat || chat.isGroup) {
-      setContactStatus(null);
-      return;
+    const timers = typingTimersRef.current;
+    for (const timer of timers.values()) {
+      clearTimeout(timer);
     }
-    getContactStatus(chat.id)
-      .then((res) => {
-        if (res.success && res.data?.status) {
-          const val: any = res.data.status;
-          const statusText =
-            typeof val === "string"
-              ? val
-              : typeof val?.status === "string"
-              ? val.status
-              : null;
-          setContactStatus(statusText);
+    timers.clear();
+    setTypingUsers({});
+
+    if (!chat?.id) return;
+    const activeId = chat.id;
+    const socket = getSocket();
+
+    const subscribe = () => {
+      socket.emit("presence:subscribe", { chatId: activeId });
+    };
+    subscribe();
+
+    const handleTypingUpdated = (data: TypingEvent) => {
+      if (data.chatId !== activeId) return;
+      const existingTimer = timers.get(data.senderId);
+      if (existingTimer) {
+        clearTimeout(existingTimer);
+        timers.delete(data.senderId);
+      }
+
+      if (data.isTyping) {
+        const displayName =
+          (data.senderName && data.senderName.trim()) ||
+          resolveSenderName(data.senderId) ||
+          data.senderId.split("@")[0];
+        const timer = setTimeout(() => {
+          timers.delete(data.senderId);
+          setTypingUsers((prev) => {
+            if (!(data.senderId in prev)) return prev;
+            const next = { ...prev };
+            delete next[data.senderId];
+            return next;
+          });
+        }, 12000);
+        timers.set(data.senderId, timer);
+
+        setTypingUsers((prev) => ({
+          ...prev,
+          [data.senderId]: displayName,
+        }));
+      } else {
+        setTypingUsers((prev) => {
+          if (!(data.senderId in prev)) return prev;
+          const next = { ...prev };
+          delete next[data.senderId];
+          return next;
+        });
+      }
+    };
+
+    const handleIncomingMessage = (data: MessageEvent) => {
+      if (data.message.chatId !== activeId || data.message.fromMe) return;
+      if (chat.isGroup) {
+        const sid = data.message.senderId;
+        const timer = timers.get(sid);
+        if (timer) {
+          clearTimeout(timer);
+          timers.delete(sid);
         }
-      })
-      .catch(() => {});
-  }, [chat?.id, chat?.isGroup]);
+        setTypingUsers((prev) => {
+          if (!(sid in prev)) return prev;
+          const next = { ...prev };
+          delete next[sid];
+          return next;
+        });
+      } else {
+        for (const timer of timers.values()) {
+          clearTimeout(timer);
+        }
+        timers.clear();
+        setTypingUsers({});
+      }
+    };
+
+    socket.on("connect", subscribe);
+    socket.on("typing:updated", handleTypingUpdated);
+    socket.on("message:received", handleIncomingMessage);
+
+    return () => {
+      socket.off("connect", subscribe);
+      socket.off("typing:updated", handleTypingUpdated);
+      socket.off("message:received", handleIncomingMessage);
+      for (const timer of timers.values()) {
+        clearTimeout(timer);
+      }
+      timers.clear();
+    };
+  }, [chat?.id, chat?.isGroup, resolveSenderName]);
 
   // Reset scroll and state when chat changes
   useEffect(() => {
@@ -503,16 +577,20 @@ export default function ChatWindow({
               </button>
             </div>
           )}
-          <div
-            className="chat-header-status"
-            title={typeof contactStatus === "string" ? contactStatus : undefined}
-          >
-            {isGroup
-              ? "Group"
-              : typeof contactStatus === "string" && contactStatus
-              ? contactStatus
-              : "Personal chat"}
-          </div>
+          {(() => {
+            const typers = Object.values(typingUsers).filter(Boolean);
+            if (typers.length === 0) return null;
+            const label = !isGroup
+              ? "typing…"
+              : typers.length === 1
+              ? `${typers[0]} is typing…`
+              : `${typers.length} people are typing…`;
+            return (
+              <div className="chat-header-status chat-header-typing">
+                {label}
+              </div>
+            );
+          })()}
         </div>
       </div>
 

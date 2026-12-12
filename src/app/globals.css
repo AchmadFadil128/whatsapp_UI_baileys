@@ -987,6 +987,11 @@ button {
   margin-top: 1px;
 }
 
+.chat-header-typing {
+  color: var(--accent-primary);
+  font-weight: 500;
+}
+
 .chat-header-rename-btn {
   width: 28px;
   height: 28px;
@@ -1357,21 +1362,47 @@ button {
   white-space: normal;
 }
 
+.message-media-frame {
+  width: 280px;
+  max-width: 100%;
+  border-radius: 8px;
+  overflow: hidden;
+  position: relative;
+  background: rgba(11, 20, 26, 0.35);
+}
+
+.message-media-image {
+  height: 220px;
+}
+
+.message-media-video {
+  height: 210px;
+  background: #000;
+}
+
 .message-image {
   display: block;
-  max-width: 100%;
-  max-height: 340px;
-  width: auto;
-  height: auto;
-  object-fit: contain;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
   cursor: pointer;
-  border-radius: 6px;
+  border-radius: 8px;
   transition: opacity 0.25s ease;
+}
+
+.message-video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  border-radius: 8px;
+  background: #000;
 }
 
 .message-image.loading {
   opacity: 0;
   position: absolute;
+  inset: 0;
   pointer-events: none;
 }
 
@@ -1381,10 +1412,11 @@ button {
 }
 
 .media-placeholder {
-  width: 260px;
-  height: 190px;
+  width: 100%;
+  height: 100%;
+  min-height: 210px;
   background: rgba(11, 20, 26, 0.35);
-  border-radius: 6px;
+  border-radius: 8px;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -4180,5 +4212,69 @@ video.status-detail-media {
   font-size: 0.875rem;
   color: var(--text-primary);
   letter-spacing: 1px;
+}
+
+/* ─── Composer Formatting Toolbar & Live Preview ──────────────── */
+.composer-format-preview {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 12px;
+  margin-bottom: 6px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-default);
+  border-left: 3px solid var(--accent-primary);
+  border-radius: 8px;
+  font-size: 0.8125rem;
+  color: var(--text-primary);
+  max-height: 84px;
+  overflow-y: auto;
+}
+
+.composer-format-preview-label {
+  color: var(--accent-primary);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.composer-format-preview-body {
+  min-width: 0;
+  flex: 1;
+  word-break: break-word;
+}
+
+.composer-format-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 2px 4px 6px;
+}
+
+.composer-format-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
+  min-width: 26px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.composer-format-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  border-color: var(--accent-primary);
+}
+
+.composer-format-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 

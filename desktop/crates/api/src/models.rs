@@ -220,7 +220,39 @@ pub struct TypingEvent {
     pub chat_id: String,
     #[serde(default)]
     pub sender_id: String,
+    #[serde(default)]
+    pub sender_name: Option<String>,
     pub is_typing: bool,
+}
+
+/// Returns true only for regular 1-on-1 or group chats (excludes status, broadcast lists, and newsletters/channels).
+pub fn is_regular_chat_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower != "status@broadcast" && !lower.ends_with("@broadcast") && !lower.ends_with("@newsletter")
+}
+
+/// Returns true if an incoming message should trigger a Windows desktop toast notification.
+pub fn should_notify_message(msg: &Message) -> bool {
+    if msg.from_me || !is_regular_chat_id(&msg.chat_id) {
+        return false;
+    }
+    if matches!(msg.r#type, MessageType::Reaction | MessageType::Unknown) {
+        return false;
+    }
+    if let Some(raw_text) = msg.text.as_deref() {
+        let lower = raw_text.trim().to_ascii_lowercase();
+        if lower.starts_with("waiting for this message")
+            || lower.starts_with("[event:")
+            || lower == "unsupported message"
+        {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -415,5 +447,47 @@ mod tests {
         let res: SyncContactsResult = serde_json::from_str(json).unwrap();
         assert_eq!(res.synced_chats, 12);
         assert_eq!(res.newly_mapped, 3);
+    }
+
+    #[test]
+    fn filters_non_regular_chat_ids_and_waiting_notifications() {
+        assert!(is_regular_chat_id("628123@s.whatsapp.net"));
+        assert!(is_regular_chat_id("120363000@g.us"));
+        assert!(!is_regular_chat_id("status@broadcast"));
+        assert!(!is_regular_chat_id("17000000@broadcast"));
+        assert!(!is_regular_chat_id("120363000@newsletter"));
+        assert!(!is_regular_chat_id("   "));
+
+        let base_msg = Message {
+            id: "M1".into(),
+            chat_id: "628123@s.whatsapp.net".into(),
+            sender_id: "628123@s.whatsapp.net".into(),
+            timestamp: 1000,
+            r#type: MessageType::Text,
+            text: Some("Halo".into()),
+            media: None,
+            quoted_message_id: None,
+            quoted_message: None,
+            from_me: false,
+            status: None,
+            push_name: None,
+            sender_name: None,
+            chat_name: None,
+            is_starred: None,
+            mentions: None,
+        };
+        assert!(should_notify_message(&base_msg));
+
+        let waiting = Message {
+            text: Some("Waiting for this message. This may take a while.".into()),
+            ..base_msg.clone()
+        };
+        assert!(!should_notify_message(&waiting));
+
+        let broadcast = Message {
+            chat_id: "status@broadcast".into(),
+            ..base_msg
+        };
+        assert!(!should_notify_message(&broadcast));
     }
 }

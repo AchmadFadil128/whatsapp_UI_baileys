@@ -209,3 +209,84 @@ pub fn render_two_factor(
         )
         .into_any_element()
 }
+
+pub fn render_whatsapp_unavailable(
+    shell: &AppShell,
+    _window: &mut Window,
+    cx: &mut Context<AppShell>,
+) -> AnyElement {
+    div()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_6()
+        .child(
+            div()
+                .w(px(460.))
+                .max_w_full()
+                .p_6()
+                .rounded(cx.theme().radius_lg)
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().group_box)
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_xl().font_semibold().child("WhatsApp Not Connected"))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("Current server status: {}", shell.wa_state.label())),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().foreground)
+                        .child(
+                            "Please link or reconnect your WhatsApp session from the Web App (QR / Pairing), then click Refresh below.",
+                        ),
+                )
+                .when_some(shell.status_error.clone(), |this, err| {
+                    this.child(Alert::error("wa-status-error", err))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .pt_2()
+                        .child(
+                            Button::new("wa-unavailable-signout")
+                                .ghost()
+                                .label("Sign Out")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.sign_out(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("wa-unavailable-refresh")
+                                .primary()
+                                .label(if shell.loading_chats {
+                                    "Checking…"
+                                } else {
+                                    "Refresh"
+                                })
+                                .loading(shell.loading_chats)
+                                .disabled(shell.loading_chats)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.refresh_status_and_chats(window, cx);
+                                })),
+                        ),
+                ),
+        )
+        .into_any_element()
+}

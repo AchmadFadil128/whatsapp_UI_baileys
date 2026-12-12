@@ -1,3 +1,7 @@
+param(
+    [string]$Version = "0.1.1"
+)
+
 $ErrorActionPreference = "Stop"
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
@@ -30,13 +34,13 @@ if (-not $iscc) {
     throw "Inno Setup 6 (ISCC.exe) not found. Install via: winget install --id JRSoftware.InnoSetup -e --scope user"
 }
 
-Write-Host "==> Compiling installer using $iscc..." -ForegroundColor Cyan
-& $iscc $issPath
+Write-Host "==> Compiling installer using $iscc (v$Version)..." -ForegroundColor Cyan
+& $iscc "/DMyAppVersion=$Version" $issPath
 if ($LASTEXITCODE -ne 0) {
     throw "ISCC.exe failed with exit code $LASTEXITCODE"
 }
 
-$outExe = Join-Path $repoRoot "desktop\installer\output\WhatsApp-HL-Setup-0.1.0.exe"
+$outExe = Join-Path $repoRoot "desktop\installer\output\WhatsApp-HL-Setup-$Version.exe"
 if (-not (Test-Path $outExe)) {
     throw "Expected installer output not found: $outExe"
 }

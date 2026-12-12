@@ -26,7 +26,9 @@ import { Boom } from "@hapi/boom";
 import { EventEmitter } from "events";
 import path from "path";
 import fs from "fs";
+import fsp from "node:fs/promises";
 import NodeCache from "@cacheable/node-cache";
+import { MAX_DB_MEDIA_CACHE_BYTES } from "@/server/lib/chunked-upload";
 import { createLogger } from "@/server/lib/logger";
 import { store } from "@/server/services/store";
 import {
@@ -64,6 +66,8 @@ const logger = createLogger("whatsapp-service");
 const AUTH_DIR = path.join(process.cwd(), "data", "whatsapp", "auth");
 const WA_VERSION_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const STATUS_BROADCAST_JID = "status@broadcast";
+const TYPING_TIMEOUT_MS = 12_000;
+const PRESENCE_SUBSCRIBE_COOLDOWN_MS = 30_000;
 const BROWSER_IDENTITY: [string, string, string] = [
   "Homelab WhatsApp",
   "Chrome",
@@ -123,6 +127,8 @@ class WhatsAppService extends EventEmitter {
   private currentPairingCode: string | null = null;
   private snapshotTrack: { pinnedIds: Set<string>; mutedIds: Set<string> } | null = null;
   private resyncInFlight: Promise<{ pinnedSynced: boolean; mutedSynced: boolean }> | null = null;
+  private typingTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private presenceSubscribedAt = new Map<string, number>();
 
   // Persistent caches across reconnects to prevent Bad MAC, retry loops, and Signal session desync
   private msgRetryCounterCache = new NodeCacheAdapter({
@@ -296,6 +302,11 @@ class WhatsAppService extends EventEmitter {
   private async cleanupSocket(): Promise<void> {
     this.clearReconnectTimer();
     this.disposeOfflineBatchDrainer();
+    for (const timer of this.typingTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.typingTimers.clear();
+    this.presenceSubscribedAt.clear();
     if (this.socket) {
       const sock = this.socket;
       this.socket = null;
@@ -847,8 +858,8 @@ class WhatsAppService extends EventEmitter {
           await store.updateChatLastMessage(transformed.chatId, transformed);
           this.emit("message:sent", { message: transformed });
 
-          // Cache the media buffer to database
-          if (sent.key?.id) {
+          // Cache the media buffer to database only when under safe BLOB threshold
+          if (sent.key?.id && buffer.length <= MAX_DB_MEDIA_CACHE_BYTES) {
             await store.saveMedia(sent.key.id, mimetype, buffer, fileName, buffer.length);
           }
 
@@ -868,6 +879,143 @@ class WhatsAppService extends EventEmitter {
       return null;
     } catch (error) {
       logger.error(error, "Failed to send media message");
+      throw error;
+    }
+  }
+
+  /**
+   * Streams a large media file from disk via Baileys `{ url: filePath }` to avoid holding
+   * large buffers in RAM and skips oversized PostgreSQL binary caching.
+   */
+  async sendMediaFromFile(
+    chatId: string,
+    filePath: string,
+    fileSize: number,
+    mimetype: string,
+    fileName?: string,
+    caption?: string,
+    replyToMessageId?: string,
+    uploadId?: string
+  ): Promise<Message | null> {
+    if (!this.socket || !this.isConnected()) {
+      throw new Error("WhatsApp belum terhubung. Silakan hubungkan ulang sesi WhatsApp.");
+    }
+
+    const emitStage = (progress: number, detail: string) => {
+      if (!uploadId) return;
+      this.emitMediaUploadProgress({
+        uploadId,
+        chatId,
+        stage: "uploading_to_whatsapp",
+        progress,
+        detail,
+      });
+    };
+
+    try {
+      const targetJid = chatId.includes("@")
+        ? chatId
+        : `${chatId}@s.whatsapp.net`;
+
+      emitStage(45, "Menyiapkan stream media untuk WhatsApp API...");
+
+      const source = { url: filePath };
+      let messagePayload: any = {};
+      if (mimetype.startsWith("image/")) {
+        messagePayload = { image: source, mimetype, caption: caption || undefined };
+      } else if (mimetype.startsWith("video/")) {
+        messagePayload = { video: source, mimetype, caption: caption || undefined };
+      } else if (mimetype.startsWith("audio/")) {
+        messagePayload = { audio: source, mimetype, ptt: false };
+      } else {
+        messagePayload = {
+          document: source,
+          mimetype,
+          caption: caption || undefined,
+          fileName: fileName || "document",
+        };
+      }
+
+      let options: any = {};
+      if (replyToMessageId) {
+        let rawMsg = this.rawMessages.get(replyToMessageId);
+        if (!rawMsg) {
+          const dbMsg = await store.getMessage(chatId, replyToMessageId);
+          if (dbMsg) {
+            rawMsg = {
+              key: {
+                id: dbMsg.id,
+                remoteJid: dbMsg.chatId,
+                participant: dbMsg.senderId !== "me" ? dbMsg.senderId : undefined,
+                fromMe: dbMsg.fromMe,
+              },
+              message: {
+                conversation: dbMsg.text || "",
+              },
+            } as any;
+          }
+        }
+        if (rawMsg) {
+          options.quoted = rawMsg;
+        }
+      }
+
+      emitStage(65, "Mengunggah & mengirim file ke WhatsApp API...");
+      const sent = await this.socket.sendMessage(targetJid, messagePayload, options);
+
+      if (sent) {
+        emitStage(90, "Memperbarui riwayat chat...");
+        if (sent.key?.id && sent.message) {
+          this.rawMessages.set(sent.key.id, sent);
+        }
+        const transformed = transformMessage(sent);
+        if (transformed) {
+          transformed.chatId = store.resolveCanonicalChatId(transformed.chatId);
+          const mentions = store.resolveMentionsInText(
+            transformed.text || transformed.media?.caption,
+            extractMentionedJids(sent)
+          );
+          if (mentions) transformed.mentions = mentions;
+          await store.addMessage(transformed);
+          await store.updateChatLastMessage(transformed.chatId, transformed);
+          this.emit("message:sent", { message: transformed });
+
+          if (sent.key?.id && fileSize <= MAX_DB_MEDIA_CACHE_BYTES) {
+            try {
+              const smallBuffer = await fsp.readFile(filePath);
+              await store.saveMedia(
+                sent.key.id,
+                mimetype,
+                smallBuffer,
+                fileName,
+                smallBuffer.length
+              );
+            } catch (cacheErr) {
+              logger.warn({ err: cacheErr, messageId: sent.key.id }, "Failed to cache sent media in DB");
+            }
+          } else {
+            logger.info(
+              { messageId: sent.key?.id, fileSize },
+              "Skipping DB binary cache for large file"
+            );
+          }
+
+          if (uploadId) {
+            this.emitMediaUploadProgress({
+              uploadId,
+              chatId: transformed.chatId,
+              stage: "completed",
+              progress: 100,
+              detail: "Terkirim ke WhatsApp",
+            });
+          }
+
+          return transformed;
+        }
+      }
+      return null;
+    } catch (error) {
+      logger.error(error, "Failed to send streamed media message");
       throw error;
     }
   }
@@ -1362,16 +1510,55 @@ class WhatsAppService extends EventEmitter {
   }
 
   /**
-   * Subscribes to presence updates for a given chat.
+   * Subscribes to presence updates for a given chat (with 30s cooldown deduplication).
    */
   async subscribePresence(chatId: string): Promise<void> {
     if (!this.socket || !this.isConnected()) return;
+    const normalized = store.resolveCanonicalChatId(normalizeJid(chatId));
+    if (
+      !normalized ||
+      normalized === STATUS_BROADCAST_JID ||
+      normalized.endsWith("@broadcast") ||
+      normalized.endsWith("@newsletter")
+    ) {
+      return;
+    }
+
+    const now = Date.now();
+    const lastSubscribed = this.presenceSubscribedAt.get(normalized) ?? 0;
+    if (now - lastSubscribed < PRESENCE_SUBSCRIBE_COOLDOWN_MS) {
+      return;
+    }
+    this.presenceSubscribedAt.set(normalized, now);
 
     try {
-      const targetJid = chatId.includes("@") ? chatId : `${chatId}@s.whatsapp.net`;
+      const targetJid = normalized.includes("@")
+        ? normalized
+        : `${normalized}@s.whatsapp.net`;
       await this.socket.presenceSubscribe(targetJid);
     } catch (err) {
-      logger.warn({ err, chatId }, "Failed to subscribe to chat presence");
+      this.presenceSubscribedAt.delete(normalized);
+      logger.warn({ err, chatId: normalized }, "Failed to subscribe to chat presence");
+    }
+  }
+
+  private clearTypingState(chatId: string, senderId?: string): void {
+    const prefix = `${chatId}::`;
+    for (const [key, timer] of Array.from(this.typingTimers.entries())) {
+      if (!key.startsWith(prefix)) continue;
+      const keySender = key.slice(prefix.length);
+      if (senderId && keySender !== senderId && chatId.endsWith("@g.us")) {
+        continue;
+      }
+      clearTimeout(timer);
+      this.typingTimers.delete(key);
+      const senderName = store.getContactName(keySender) || keySender.split("@")[0];
+      this.emit("typing:updated", {
+        chatId,
+        senderId: keySender,
+        senderName,
+        isTyping: false,
+      });
     }
   }
 
@@ -1864,7 +2051,11 @@ class WhatsAppService extends EventEmitter {
           "Status broadcast received (excluded from chat list)"
         );
         this.persistStatus(raw, message);
-        if (type === "notify") {
+        if (!message.fromMe) {
+        this.clearTypingState(message.chatId, message.senderId);
+      }
+
+      if (type === "notify") {
           this.emit("message:received", { message });
         }
         continue;
@@ -1878,7 +2069,11 @@ class WhatsAppService extends EventEmitter {
         );
         await store.addMessage(message);
         await store.updateChatLastMessage(message.chatId, message, type === "notify");
-        if (type === "notify") {
+        if (!message.fromMe) {
+        this.clearTypingState(message.chatId, message.senderId);
+      }
+
+      if (type === "notify") {
           this.emit("message:received", { message });
           const channelChat = store.getChat(message.chatId);
           if (channelChat) {
@@ -1910,6 +2105,10 @@ class WhatsAppService extends EventEmitter {
         this.downloadMedia(message.id).catch((err) => {
           logger.warn({ err, messageId: message.id }, "Failed to pre-cache sticker media");
         });
+      }
+
+      if (!message.fromMe) {
+        this.clearTypingState(message.chatId, message.senderId);
       }
 
       if (type === "notify") {
@@ -2289,7 +2488,7 @@ class WhatsAppService extends EventEmitter {
       for (const raw of chats) {
         if (!raw.id) continue;
         const rawChatId = normalizeJid(raw.id);
-        if (rawChatId === STATUS_BROADCAST_JID) continue;
+        if (rawChatId === STATUS_BROADCAST_JID || rawChatId.endsWith("@broadcast")) continue;
 
         const rawAny = raw as unknown as Record<string, unknown>;
         if (typeof rawAny.pnJid === "string") {
@@ -2397,17 +2596,48 @@ class WhatsAppService extends EventEmitter {
     presence: BaileysEventMap["presence.update"]
   ): void {
     const chatId = store.resolveCanonicalChatId(normalizeJid(presence.id));
+    if (
+      !chatId ||
+      chatId === STATUS_BROADCAST_JID ||
+      chatId.endsWith("@broadcast") ||
+      chatId.endsWith("@newsletter")
+    ) {
+      return;
+    }
+
     const presences = presence.presences;
 
     for (const [participantJid, presenceData] of Object.entries(presences)) {
       const senderId = store.resolveCanonicalSenderId(normalizeJid(participantJid));
+      const senderName = store.getContactName(senderId) || senderId.split("@")[0];
       const isTyping =
         presenceData.lastKnownPresence === "composing" ||
         presenceData.lastKnownPresence === "recording";
 
+      const timerKey = `${chatId}::${senderId}`;
+      const existingTimer = this.typingTimers.get(timerKey);
+      if (existingTimer) {
+        clearTimeout(existingTimer);
+        this.typingTimers.delete(timerKey);
+      }
+
+      if (isTyping) {
+        const timeout = setTimeout(() => {
+          this.typingTimers.delete(timerKey);
+          this.emit("typing:updated", {
+            chatId,
+            senderId,
+            senderName,
+            isTyping: false,
+          });
+        }, TYPING_TIMEOUT_MS);
+        this.typingTimers.set(timerKey, timeout);
+      }
+
       this.emit("typing:updated", {
         chatId,
         senderId,
+        senderName,
         isTyping,
       });
     }

@@ -219,27 +219,29 @@ export default function MessageBubble({
 
     return (
       <div className="message-media">
-        {!imageLoaded && !imageError && (
-          <div className="media-placeholder">
-            <div className="spinner spinner-sm" />
-          </div>
-        )}
-        {imageError ? (
-          <div className="media-placeholder media-error">
-            <span>📷</span>
-            <span>Could not load image</span>
-          </div>
-        ) : (
-          <img
-            src={mediaUrl}
-            alt={caption || "Photo"}
-            className={`message-image ${imageLoaded ? "loaded" : "loading"}`}
-            onLoad={() => setImageLoaded(true)}
-            onError={() => setImageError(true)}
-            onClick={() => setShowLightbox(true)}
-            loading="lazy"
-          />
-        )}
+        <div className="message-media-frame message-media-image">
+          {!imageLoaded && !imageError && (
+            <div className="media-placeholder">
+              <div className="spinner spinner-sm" />
+            </div>
+          )}
+          {imageError ? (
+            <div className="media-placeholder media-error">
+              <span>📷</span>
+              <span>Could not load image</span>
+            </div>
+          ) : (
+            <img
+              src={mediaUrl}
+              alt={caption || "Photo"}
+              className={`message-image ${imageLoaded ? "loaded" : "loading"}`}
+              onLoad={() => setImageLoaded(true)}
+              onError={() => setImageError(true)}
+              onClick={() => setShowLightbox(true)}
+              loading="lazy"
+            />
+          )}
+        </div>
         {caption && (
           <div className="message-text media-caption">
             <FormattedMessageText
@@ -259,13 +261,14 @@ export default function MessageBubble({
 
     return (
       <div className="message-media">
-        <video
-          src={mediaUrl}
-          controls
-          className="message-image loaded"
-          style={{ maxWidth: "100%", borderRadius: "8px", background: "#000" }}
-          preload="metadata"
-        />
+        <div className="message-media-frame message-media-video">
+          <video
+            src={mediaUrl}
+            controls
+            className="message-video loaded"
+            preload="metadata"
+          />
+        </div>
         {caption && (
           <div className="message-text media-caption">
             <FormattedMessageText

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { store } from "@/server/services/store";
+import { whatsappService } from "@/server/services/whatsapp.service";
 import type { ApiResponse, Message } from "@/types";
 
 export async function GET(
@@ -17,6 +18,11 @@ export async function GET(
 
   const decodedChatId = decodeURIComponent(chatId);
   const messages = await store.getMessages(decodedChatId, limit, before, around);
+
+  // Subscribe to presence updates when a chat is opened (only for initial load without pagination cursor)
+  if (!before && !around && whatsappService.isConnected()) {
+    whatsappService.subscribePresence(decodedChatId).catch(() => {});
+  }
 
   return NextResponse.json({
     success: true,

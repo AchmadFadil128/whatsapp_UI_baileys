@@ -5,6 +5,12 @@ import { useState, useRef, useCallback, useEffect, type KeyboardEvent } from "re
 import type { Message } from "@/types";
 import { getSocket } from "@/lib/socket";
 import { replaceMentionsWithNames } from "@/lib/message-formatter";
+import {
+  applyWhatsAppFormat,
+  hasWhatsAppFormatting,
+  type FormatAction,
+} from "@/lib/composer-formatting";
+import FormattedMessageText from "@/components/FormattedMessageText";
 import { CloseIcon, DocumentIcon, EmojiIcon, PlusIcon, SendIcon, MicIcon } from "@/components/Icons";
 import EmojiPicker from "@/components/EmojiPicker";
 
@@ -139,22 +145,60 @@ export default function MessageInput({
     }
   }, [text, attachments, disabled, onSend, chatId]);
 
-  const handleKeyDown = useCallback(
-    (e: KeyboardEvent<HTMLTextAreaElement>) => {
-      if (e.key === "Enter" && !e.shiftKey) {
-        e.preventDefault();
-        handleSend();
-      }
-    },
-    [handleSend]
-  );
-
   const handleInput = useCallback(() => {
     const textarea = textareaRef.current;
     if (!textarea) return;
     textarea.style.height = "auto";
     textarea.style.height = `${Math.min(textarea.scrollHeight, 120)}px`;
   }, []);
+
+  const applyFormatAction = useCallback(
+    (action: FormatAction) => {
+      if (disabled) return;
+      const textarea = textareaRef.current;
+      const start = textarea?.selectionStart ?? text.length;
+      const end = textarea?.selectionEnd ?? text.length;
+      const next = applyWhatsAppFormat(text, start, end, action);
+      setText(next.text);
+      notifyTyping();
+
+      requestAnimationFrame(() => {
+        if (!textarea) return;
+        textarea.focus();
+        textarea.setSelectionRange(next.selectionStart, next.selectionEnd);
+        handleInput();
+      });
+    },
+    [disabled, text, notifyTyping, handleInput]
+  );
+
+  const handleKeyDown = useCallback(
+    (e: KeyboardEvent<HTMLTextAreaElement>) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        handleSend();
+        return;
+      }
+
+      if (e.ctrlKey || e.metaKey) {
+        const key = e.key.toLowerCase();
+        if (key === "b" && !e.shiftKey) {
+          e.preventDefault();
+          applyFormatAction("bold");
+        } else if (key === "i" && !e.shiftKey) {
+          e.preventDefault();
+          applyFormatAction("italic");
+        } else if (key === "x" && e.shiftKey) {
+          e.preventDefault();
+          applyFormatAction("strike");
+        } else if (key === "e" && !e.shiftKey) {
+          e.preventDefault();
+          applyFormatAction("code");
+        }
+      }
+    },
+    [handleSend, applyFormatAction]
+  );
 
   /**
    * Handles Ctrl+V paste events to attach one or more images directly from clipboard.
@@ -263,6 +307,7 @@ export default function MessageInput({
 
   const allPhotos = attachments.length > 0 && attachments.every((a) => a.file.type.startsWith("image/"));
   const canSend = !disabled && (text.trim().length > 0 || attachments.length > 0);
+  const showFormatPreview = hasWhatsAppFormatting(text);
 
   return (
     <div
@@ -362,6 +407,98 @@ export default function MessageInput({
           </div>
         </div>
       )}
+
+      {showFormatPreview && (
+        <div className="composer-format-preview" aria-label="Formatting preview">
+          <span className="composer-format-preview-label">Preview:</span>
+          <div className="composer-format-preview-body">
+            <FormattedMessageText text={text} />
+          </div>
+        </div>
+      )}
+
+      <div className="composer-format-toolbar" role="toolbar" aria-label="Text formatting">
+        <button
+          type="button"
+          className="composer-format-btn"
+          title="Bold (Ctrl+B)"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => applyFormatAction("bold")}
+          disabled={disabled}
+        >
+          <strong>B</strong>
+        </button>
+        <button
+          type="button"
+          className="composer-format-btn"
+          title="Italic (Ctrl+I)"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => applyFormatAction("italic")}
+          disabled={disabled}
+        >
+          <em>I</em>
+        </button>
+        <button
+          type="button"
+          className="composer-format-btn"
+          title="Strikethrough (Ctrl+Shift+X)"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => applyFormatAction("strike")}
+          disabled={disabled}
+        >
+          <s>S</s>
+        </button>
+        <button
+          type="button"
+          className="composer-format-btn"
+          title="Monospace / Inline Code (Ctrl+E)"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => applyFormatAction("code")}
+          disabled={disabled}
+        >
+          <code>&lt;/&gt;</code>
+        </button>
+        <button
+          type="button"
+          className="composer-format-btn"
+          title="Code Block"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => applyFormatAction("codeblock")}
+          disabled={disabled}
+        >
+          Code
+        </button>
+        <button
+          type="button"
+          className="composer-format-btn"
+          title="Quote"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => applyFormatAction("quote")}
+          disabled={disabled}
+        >
+          &ldquo;&rdquo;
+        </button>
+        <button
+          type="button"
+          className="composer-format-btn"
+          title="Bulleted List"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => applyFormatAction("bullet")}
+          disabled={disabled}
+        >
+          • List
+        </button>
+        <button
+          type="button"
+          className="composer-format-btn"
+          title="Numbered List"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => applyFormatAction("numbered")}
+          disabled={disabled}
+        >
+          1. List
+        </button>
+      </div>
 
       <div className="message-input-row">
         {showEmojiPicker && (

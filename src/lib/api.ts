@@ -183,6 +183,148 @@ function classifyHttpUploadError(status: number, bodyText: string): string {
   }
 }
 
+export const CHUNK_UPLOAD_THRESHOLD_BYTES = 2 * 1024 * 1024; // 2 MB
+export const CHUNK_UPLOAD_SLICE_BYTES = 2 * 1024 * 1024; // 2 MB per chunk
+export const MAX_MEDIA_FILE_SIZE_BYTES = 500 * 1024 * 1024; // 500 MB
+
+function generateClientUploadId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `up-${crypto.randomUUID().replace(/[^a-zA-Z0-9_-]/g, "")}`;
+  }
+  return `up-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function uploadSingleChunk(params: {
+  uploadId: string;
+  chunkIndex: number;
+  totalChunks: number;
+  blob: Blob;
+  onChunkProgress: (loaded: number) => void;
+}): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `${BASE_URL}/api/messages/media/chunk`, true);
+    xhr.timeout = 120000;
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.setRequestHeader("X-Upload-Id", params.uploadId);
+    xhr.setRequestHeader("X-Chunk-Index", String(params.chunkIndex));
+    xhr.setRequestHeader("X-Total-Chunks", String(params.totalChunks));
+
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable) {
+        params.onChunkProgress(event.loaded);
+      }
+    };
+
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve();
+      } else {
+        reject(new Error(classifyHttpUploadError(xhr.status, xhr.responseText || "")));
+      }
+    };
+
+    xhr.onerror = () => {
+      reject(new Error("Koneksi ke server terputus saat mengunggah potongan file."));
+    };
+
+    xhr.ontimeout = () => {
+      reject(new Error("Waktu unggah potongan file habis (timeout)."));
+    };
+
+    xhr.onabort = () => {
+      reject(new Error("Proses unggah dibatalkan."));
+    };
+
+    xhr.send(params.blob);
+  });
+}
+
+async function sendMediaChunkedWithProgress(
+  chatId: string,
+  file: File,
+  options?: {
+    caption?: string;
+    replyToMessageId?: string;
+    uploadId?: string;
+  },
+  callbacks?: SendMediaProgressCallbacks
+): Promise<ApiResponse<Message>> {
+  const uploadId =
+    options?.uploadId && /^[a-zA-Z0-9_-]{8,96}$/.test(options.uploadId)
+      ? options.uploadId
+      : generateClientUploadId();
+  const totalChunks = Math.ceil(file.size / CHUNK_UPLOAD_SLICE_BYTES);
+  let uploadedBytes = 0;
+
+  try {
+    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
+      const start = chunkIndex * CHUNK_UPLOAD_SLICE_BYTES;
+      const end = Math.min(file.size, start + CHUNK_UPLOAD_SLICE_BYTES);
+      const slice = file.slice(start, end);
+
+      await uploadSingleChunk({
+        uploadId,
+        chunkIndex,
+        totalChunks,
+        blob: slice,
+        onChunkProgress: (chunkLoaded) => {
+          const totalLoaded = Math.min(file.size, uploadedBytes + chunkLoaded);
+          const percent = Math.min(99, Math.round((totalLoaded / file.size) * 100));
+          callbacks?.onServerProgress?.(percent, totalLoaded, file.size);
+        },
+      });
+
+      uploadedBytes = end;
+      const percent = Math.min(99, Math.round((uploadedBytes / file.size) * 100));
+      callbacks?.onServerProgress?.(percent, uploadedBytes, file.size);
+    }
+
+    callbacks?.onServerProgress?.(100, file.size, file.size);
+    callbacks?.onServerUploadComplete?.();
+
+    const response = await fetch(`${BASE_URL}/api/messages/media/complete`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        uploadId,
+        chatId,
+        fileName: file.name || "attachment",
+        mimetype: file.type || "application/octet-stream",
+        totalChunks,
+        caption: options?.caption,
+        replyToMessageId: options?.replyToMessageId,
+      }),
+    });
+
+    const responseText = await response.text();
+    if (!response.ok) {
+      return {
+        success: false,
+        error: classifyHttpUploadError(response.status, responseText),
+      };
+    }
+
+    const parsed = JSON.parse(responseText) as ApiResponse<Message>;
+    if (!parsed.success && !parsed.error) {
+      parsed.error = "Server gagal memproses file.";
+    }
+    return parsed;
+  } catch (error) {
+    // Best-effort cleanup of abandoned chunks
+    fetch(`${BASE_URL}/api/messages/media/chunk?uploadId=${encodeURIComponent(uploadId)}`, {
+      method: "DELETE",
+    }).catch(() => {});
+
+    return {
+      success: false,
+      error: error instanceof Error ? error.message : "Gagal mengunggah file ke server.",
+    };
+  }
+}
+
 export function sendMediaMessageWithProgress(
   chatId: string,
   file: File,
@@ -193,6 +335,18 @@ export function sendMediaMessageWithProgress(
   },
   callbacks?: SendMediaProgressCallbacks
 ): Promise<ApiResponse<Message>> {
+  if (file.size > MAX_MEDIA_FILE_SIZE_BYTES) {
+    const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
+    return Promise.resolve({
+      success: false,
+      error: `Ukuran file "${file.name}" (${sizeMb} MB) melebihi batas maksimum 500 MB.`,
+    });
+  }
+
+  if (file.size > CHUNK_UPLOAD_THRESHOLD_BYTES) {
+    return sendMediaChunkedWithProgress(chatId, file, options, callbacks);
+  }
+
   return new Promise((resolve) => {
     const formData = new FormData();
     formData.append("chatId", chatId);
